@@ -1,13 +1,8 @@
-//! Thread-safe atomic counters for extraction metrics.
-//!
-//! `ExtractionStats` keeps each counter in an `AtomicU64`, so workers update
-//! it per article without a lock. The counters are saved in each checkpoint
-//! and restored when a run resumes.
+//! Lock-free extraction counters, saved in each checkpoint and restored on resume.
 
 use crate::checkpoint::CheckpointStats;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Thread-safe atomic counters for extraction metrics.
 #[derive(Default)]
 pub struct ExtractionStats {
     pub articles_processed: AtomicU64,
@@ -133,8 +128,6 @@ impl ExtractionStats {
         }
     }
 
-    /// Sets every counter to the value saved in a checkpoint, so a resumed run
-    /// continues counting from where the interrupted one stopped.
     pub fn restore_from(&self, cp: &CheckpointStats) {
         let restored = Self::from_checkpoint(cp);
         let pairs = [
@@ -154,7 +147,6 @@ impl ExtractionStats {
         }
     }
 
-    /// An independent copy of the current counter values.
     #[must_use]
     pub fn snapshot(&self) -> Self {
         Self::from_checkpoint(&self.to_checkpoint())

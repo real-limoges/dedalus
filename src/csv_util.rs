@@ -1,15 +1,10 @@
-//! CSV file names and layout detection.
-//!
-//! Extraction writes each CSV type either as one file (`nodes.csv`) or as
-//! numbered shards (`nodes_000.csv`, `nodes_001.csv`, ...). This module owns
-//! those names, so merge, load and extraction agree on what a shard file is
-//! and how many shards an output directory holds.
+//! CSV file names (`nodes.csv`, `nodes_000.csv`) and layout detection,
+//! shared by extraction, merge and load.
 
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// A type of CSV file produced by extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CsvType {
     Nodes,
@@ -23,7 +18,7 @@ pub enum CsvType {
 }
 
 impl CsvType {
-    /// All CSV types in load order.
+    /// In load order.
     pub const ALL: &[Self] = &[
         Self::Nodes,
         Self::Edges,
@@ -35,7 +30,6 @@ impl CsvType {
         Self::ArticleExternalLinks,
     ];
 
-    /// The base filename (without shard suffix or `.csv` extension).
     pub fn base_name(self) -> &'static str {
         match self {
             Self::Nodes => "nodes",
@@ -49,7 +43,6 @@ impl CsvType {
         }
     }
 
-    /// The header row, in typed-column style (`id:ID`, `:START_ID`, `:TYPE`).
     pub fn header(self) -> [&'static str; 3] {
         match self {
             Self::Nodes => ["id:ID", "title", ":LABEL"],
@@ -63,8 +56,7 @@ impl CsvType {
         }
     }
 
-    /// Whether the same row can come from several pages, so a merge must
-    /// keep only the first row for each id.
+    /// Rows that several pages can produce, so a merge keeps the first per id.
     pub fn is_shared_node(self) -> bool {
         matches!(
             self,
@@ -72,18 +64,15 @@ impl CsvType {
         )
     }
 
-    /// The merged (single) file name, such as `nodes.csv`.
     pub fn merged_file_name(self) -> String {
         format!("{}.csv", self.base_name())
     }
 
-    /// The file name of one shard, such as `nodes_003.csv`.
     pub fn shard_file_name(self, shard: u32) -> String {
         format!("{}_{shard:03}.csv", self.base_name())
     }
 
-    /// The shard number in `file_name`, if it is exactly a shard file name
-    /// of this type (`nodes_003.csv` is shard 3; `nodes_3.csv` is not a shard).
+    /// `nodes_003.csv` is shard 3; `nodes_3.csv` is not a shard.
     pub fn shard_index(self, file_name: &str) -> Option<u32> {
         let digits = file_name
             .strip_prefix(self.base_name())?
@@ -96,8 +85,6 @@ impl CsvType {
         (self.shard_file_name(shard) == file_name).then_some(shard)
     }
 
-    /// The files extraction writes for this type: the merged name when
-    /// `csv_shards` is 1, otherwise one file per shard.
     pub fn file_names(self, csv_shards: u32) -> Vec<String> {
         if csv_shards == 1 {
             vec![self.merged_file_name()]
@@ -107,14 +94,12 @@ impl CsvType {
     }
 }
 
-/// Whether `file_name` is a shard file of any CSV type.
 pub fn is_shard_file(file_name: &str) -> bool {
     CsvType::ALL
         .iter()
         .any(|t| t.shard_index(file_name).is_some())
 }
 
-/// Whether CSV output is a single file per type or sharded across N files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CsvLayout {
     Single,
@@ -130,11 +115,7 @@ impl std::fmt::Display for CsvLayout {
     }
 }
 
-/// Detects whether the output directory holds merged or sharded CSV files.
-///
-/// A merged `nodes.csv` wins when both are present. That happens after a
-/// merge that did not archive its shards, and load and analytics need the
-/// merged files.
+/// A merged `nodes.csv` wins over shards left by a merge without `--archive`.
 pub fn detect_csv_layout(output_dir: &str) -> Result<CsvLayout> {
     if Path::new(output_dir)
         .join(CsvType::Nodes.merged_file_name())
@@ -153,11 +134,8 @@ pub fn detect_csv_layout(output_dir: &str) -> Result<CsvLayout> {
     })
 }
 
-/// The number of node shards in `output_dir`.
-///
-/// Fails unless the shards are numbered exactly `0..N`. A gap means a lost
-/// file or files from different runs, and merging those would silently drop
-/// or mix data.
+/// Fails unless the node shards are numbered exactly `0..N`: a gap means a
+/// lost file or a mix of runs.
 pub fn count_shards(output_dir: &str) -> Result<u32> {
     let indices = shard_indices(output_dir, CsvType::Nodes)?;
     if indices.is_empty() {
@@ -173,7 +151,6 @@ pub fn count_shards(output_dir: &str) -> Result<u32> {
     Ok(indices.len() as u32)
 }
 
-/// The sorted shard numbers of one CSV type present in `output_dir`.
 fn shard_indices(output_dir: &str, csv_type: CsvType) -> Result<Vec<u32>> {
     let mut indices: Vec<u32> = file_names_in(output_dir)?
         .iter()
@@ -183,11 +160,8 @@ fn shard_indices(output_dir: &str, csv_type: CsvType) -> Result<Vec<u32>> {
     Ok(indices)
 }
 
-/// CSV files in `output_dir` that a run with `csv_shards` shards would not
-/// write: the merged files of a sharded run, or shards of another count.
-///
-/// Extraction removes these before a fresh run, so a later load or merge
-/// cannot pick up rows from an earlier run.
+/// CSV files a run with `csv_shards` shards would not write, removed before a
+/// fresh run so a later merge or load cannot pick up an earlier run's rows.
 pub fn stale_csv_files(output_dir: &str, csv_shards: u32) -> Result<Vec<PathBuf>> {
     let current: Vec<String> = CsvType::ALL
         .iter()
@@ -203,7 +177,6 @@ pub fn stale_csv_files(output_dir: &str, csv_shards: u32) -> Result<Vec<PathBuf>
         .collect())
 }
 
-/// The names of the regular files directly inside `dir`.
 fn file_names_in(dir: &str) -> Result<Vec<String>> {
     if !Path::new(dir).exists() {
         return Ok(Vec::new());

@@ -1,9 +1,5 @@
-//! Multistream dump support for parallel decompression and parsing.
-//!
-//! Parses the bz2-compressed index file to extract `StreamRange` byte offsets,
-//! then parses streams with `parse_stream` (one stream) or `parse_streams` (a
-//! run in dump order). Each rayon worker seeks to, decompresses and parses its
-//! own bz2 stream.
+//! Multistream dumps: stream offsets from the index file, and parallel parsing
+//! where each rayon worker reads and decompresses its own bz2 stream.
 
 use crate::models::WikiPage;
 use crate::parser::PageParser;
@@ -15,22 +11,14 @@ use std::io::{BufRead, BufReader, Cursor, Read};
 use std::os::unix::fs::FileExt;
 use tracing::info;
 
-/// A contiguous bz2 stream within the multistream dump.
 #[derive(Debug, Clone)]
 pub struct StreamRange {
-    /// Byte offset where this bz2 stream starts in the dump file.
     pub offset: u64,
-    /// Number of bytes in this bz2 stream (until the next stream starts).
     pub length: u64,
 }
 
-/// Parses the multistream index file into the byte range of each bz2 stream.
-///
-/// The index file is bz2-compressed. Each decompressed line has the format:
-///   `byte_offset:page_id:page_title`
-///
-/// Lines that share a `byte_offset` belong to the same bz2 stream. Each
-/// stream's length is the distance to the next offset.
+/// Index lines are `byte_offset:page_id:page_title`; lines sharing an offset
+/// belong to one stream.
 pub fn parse_multistream_index(index_path: &str, dump_path: &str) -> Result<Vec<StreamRange>> {
     info!("Parsing multistream index: {}", index_path);
 
@@ -39,8 +27,7 @@ pub fn parse_multistream_index(index_path: &str, dump_path: &str) -> Result<Vec<
     let decoder = MultiBzDecoder::new(file);
     let reader = BufReader::with_capacity(256 * 1024, decoder);
 
-    // Collect offsets in file order, skipping a repeat of the previous one.
-    // `ranges_from_offsets` rejects any other repeat, since offsets must increase.
+    // Only adjacent repeats are skipped; `ranges_from_offsets` rejects any other.
     let mut offsets: Vec<u64> = Vec::with_capacity(250_000);
     let mut last_offset: Option<u64> = None;
 
@@ -64,7 +51,6 @@ pub fn parse_multistream_index(index_path: &str, dump_path: &str) -> Result<Vec<
         anyhow::bail!("No stream offsets found in multistream index");
     }
 
-    // Get dump file size for the last stream's length
     let dump_size = fs::metadata(dump_path)
         .with_context(|| format!("Failed to stat dump file: {}", dump_path))?
         .len();
@@ -82,9 +68,8 @@ pub fn parse_multistream_index(index_path: &str, dump_path: &str) -> Result<Vec<
     Ok(ranges)
 }
 
-/// Turns the sorted, distinct stream offsets into ranges. The last stream runs
-/// to the end of the dump. Fails if the offsets do not increase or run past
-/// the end of the dump, which means the index belongs to a different dump.
+/// Offsets that do not increase or run past the dump mean the index belongs
+/// to a different dump.
 fn ranges_from_offsets(offsets: &[u64], dump_size: u64) -> Result<Vec<StreamRange>> {
     let ends = offsets
         .iter()
@@ -106,16 +91,13 @@ fn ranges_from_offsets(offsets: &[u64], dump_size: u64) -> Result<Vec<StreamRang
         .collect()
 }
 
-/// Opens the dump once, for every `parse_stream` call of a pass to share.
+/// One handle shared by every `parse_stream` call of a pass.
 pub fn open_dump(dump_path: &str) -> Result<File> {
     File::open(dump_path).with_context(|| format!("Failed to open dump: {dump_path}"))
 }
 
-/// Parses every page in one bz2 stream of the dump. A stream that fails to
-/// decompress or parse is an error: skipping it would silently drop pages.
-///
-/// Reads the compressed stream with one positioned read, so any number of
-/// threads can share one handle without seeking it.
+/// An unreadable stream is an error, since skipping it would drop pages.
+/// A positioned read lets threads share one handle without seeking it.
 pub fn parse_stream(dump: &File, range: &StreamRange, skip_text: bool) -> Result<Vec<WikiPage>> {
     let length = usize::try_from(range.length).context("Stream too large for memory")?;
     let mut compressed = vec![0u8; length];
@@ -128,8 +110,7 @@ pub fn parse_stream(dump: &File, range: &StreamRange, skip_text: bool) -> Result
         })?;
     let decoder = BzDecoder::new(compressed.as_slice());
 
-    // Wrap decompressed XML in <mediawiki> tags since individual streams
-    // contain bare <page> elements without a root wrapper.
+    // A stream holds bare <page> elements with no root.
     let prefix = Cursor::new(b"<mediawiki>" as &[u8]);
     let suffix = Cursor::new(b"</mediawiki>" as &[u8]);
     let wrapped = prefix.chain(decoder).chain(suffix);
@@ -146,8 +127,7 @@ pub fn parse_stream(dump: &File, range: &StreamRange, skip_text: bool) -> Result
     }
 }
 
-/// Parses the given streams in parallel, one rayon task per stream, and
-/// returns their pages in dump order.
+/// Pages come back in dump order.
 pub fn parse_streams(
     dump_path: &str,
     ranges: &[StreamRange],
@@ -161,11 +141,7 @@ pub fn parse_streams(
     Ok(per_stream.into_iter().flatten().collect())
 }
 
-/// Finds the multistream index file for a dump from the dump's path.
-///
-/// Wikipedia names the two files like this:
-///   Dump:  `*-multistream.xml.bz2`
-///   Index: `*-multistream-index.txt.bz2`
+/// `*-multistream.xml.bz2` pairs with `*-multistream-index.txt.bz2`.
 pub fn detect_index_path(dump_path: &str) -> Option<String> {
     if !dump_path.contains("multistream") {
         return None;
@@ -199,7 +175,6 @@ mod tests {
     }
 
     fn create_multistream_dump() -> (NamedTempFile, NamedTempFile) {
-        // Create two independent bz2 streams with page XML
         let stream1_xml = b"<page>
             <title>Article One</title>
             <id>1</id>
@@ -225,13 +200,11 @@ mod tests {
 
         let stream1_len = stream1_bz2.len() as u64;
 
-        // Concatenate bz2 streams into dump file
         let mut dump = NamedTempFile::new().unwrap();
         dump.write_all(&stream1_bz2).unwrap();
         dump.write_all(&stream2_bz2).unwrap();
         dump.flush().unwrap();
 
-        // Create index file (bz2-compressed)
         let index_content = format!(
             "0:1:Article One\n0:2:Article Two\n{}:3:Article Three\n",
             stream1_len

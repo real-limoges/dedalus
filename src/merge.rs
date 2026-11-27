@@ -1,11 +1,6 @@
-//! CSV shard merger.
-//!
-//! Concatenates the numbered shards of each CSV type (`nodes_000.csv`, ...)
-//! into one merged file (`nodes.csv`), which is what load and analytics read.
-//! Category, image and external link nodes can be written by pages in
-//! different shards, so their merge keeps only the first row for each id.
-//! Each merged file is written to a `.tmp` sibling and renamed into place, so
-//! an interrupted merge never leaves a truncated `nodes.csv` behind.
+//! Concatenates `nodes_000.csv`, ... into `nodes.csv` for each CSV type.
+//! Shared nodes (categories, images, external links) can appear in several
+//! shards, so only the first row per id is kept.
 
 use crate::atomic_file::write_atomically;
 use crate::config::MERGE_BUF_SIZE;
@@ -18,8 +13,6 @@ use std::io::BufReader;
 use std::path::Path;
 use tracing::info;
 
-/// Merges `shard_count` shards of every CSV type into single files.
-///
 /// Fails before writing anything when any shard file is missing.
 pub fn merge_csv_shards(output_dir: &str, shard_count: u32) -> Result<()> {
     info!("Merging {shard_count} CSV shards in {output_dir}");
@@ -43,17 +36,15 @@ pub fn merge_csv_shards(output_dir: &str, shard_count: u32) -> Result<()> {
     Ok(())
 }
 
-/// Counts the shards in `output_dir` and merges them. Returns the count.
-///
-/// This is for a standalone merge, where no extraction run gives the shard
-/// count. Fails unless the shards are numbered exactly `0..N`.
+/// For a standalone merge, where no run gives the shard count.
+/// Fails unless the shards are numbered exactly `0..N`.
 pub fn merge_detected_shards(output_dir: &str) -> Result<u32> {
     let shard_count = csv_util::count_shards(output_dir)?;
     merge_csv_shards(output_dir, shard_count)?;
     Ok(shard_count)
 }
 
-/// Merges the shards of one CSV type. Returns the number of rows written.
+/// Returns the number of rows written.
 fn merge_type(output_dir: &str, csv_type: CsvType, shard_count: u32) -> Result<u64> {
     let merged_path = Path::new(output_dir).join(csv_type.merged_file_name());
     let mut seen_ids: FxHashSet<Box<[u8]>> = FxHashSet::default();
@@ -82,7 +73,7 @@ fn merge_type(output_dir: &str, csv_type: CsvType, shard_count: u32) -> Result<u
                 );
             }
 
-            // Rows are copied as bytes through one reused record, without UTF-8 validation.
+            // Copied as bytes, skipping UTF-8 validation.
             let mut record = csv::ByteRecord::new();
             while reader
                 .read_byte_record(&mut record)
@@ -108,10 +99,8 @@ fn merge_type(output_dir: &str, csv_type: CsvType, shard_count: u32) -> Result<u
     Ok(rows)
 }
 
-/// Moves shard files (`nodes_000.csv`, ...) into `output_dir/shards/`.
-///
-/// Shards archived by an earlier run are removed first, so the archive only
-/// ever holds the shards of the latest merge.
+/// Moves shard files into `output_dir/shards/`, first removing any archived
+/// earlier, so the archive holds only the latest merge's shards.
 pub fn archive_shards(output_dir: &str) -> Result<()> {
     let shards_dir = Path::new(output_dir).join("shards");
     fs::create_dir_all(&shards_dir).context("Failed to create shards archive directory")?;

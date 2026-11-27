@@ -1,19 +1,14 @@
 //! Brace-matching parser that pulls key-value fields out of `{{Infobox ...}}` templates.
-//!
-//! It tracks brace depth to match nested `{{...}}` templates, and uses `memchr`
-//! (SIMD-accelerated) to skip the plain text between braces.
 
 use memchr::{memchr, memchr2};
 use serde::{Deserialize, Serialize};
 
-/// A parsed `{{Infobox ...}}` template with its type name and key-value fields.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Infobox {
     pub infobox_type: String,
     pub fields: Vec<(String, String)>,
 }
 
-/// Extracts all `{{Infobox ...}}` templates from article wikitext.
 pub fn extract_infoboxes(text: &str) -> Vec<Infobox> {
     let mut results = Vec::new();
     let bytes = text.as_bytes();
@@ -35,8 +30,7 @@ pub fn extract_infoboxes(text: &str) -> Vec<Infobox> {
     results
 }
 
-/// Byte offset of the first `{{Infobox` (case-insensitive, whitespace allowed
-/// after the braces). `memchr` jumps from one `{` to the next.
+/// Case-insensitive, with whitespace allowed after the braces.
 fn find_infobox_start(bytes: &[u8]) -> Option<usize> {
     let mut offset = 0;
     while let Some(pos) = memchr(b'{', &bytes[offset..]) {
@@ -49,8 +43,7 @@ fn find_infobox_start(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-/// True if `bytes` starts with `{{`, optional whitespace, then the word
-/// `infobox` ending at a space, underscore, newline, `|` or `}`.
+/// The word must end there, so `{{Infoboxes}}` does not match.
 fn is_infobox_open(bytes: &[u8]) -> bool {
     let word = b"infobox";
     let Some(after_braces) = bytes.strip_prefix(b"{{") else {
@@ -66,8 +59,6 @@ fn is_infobox_open(bytes: &[u8]) -> bool {
     }
 }
 
-/// Finds the `}}` that closes the `{{` at `start`.
-/// `memchr2` skips the plain text between braces.
 fn find_matching_close(bytes: &[u8], start: usize) -> Option<usize> {
     let mut depth: i32 = 0;
     let mut i = start;
@@ -82,7 +73,6 @@ fn find_matching_close(bytes: &[u8], start: usize) -> Option<usize> {
             }
             i += 2;
         } else {
-            // Jump to the next `{` or `}`.
             match memchr2(b'{', b'}', &bytes[i..]) {
                 Some(offset) if offset > 0 => i += offset,
                 _ => i += 1,
@@ -122,8 +112,7 @@ fn parse_infobox_inner(inner: &str) -> Option<Infobox> {
     })
 }
 
-/// Splits `key = value` at the first `=`, unless that `=` sits inside a nested
-/// template or link, in which case the segment is positional and has no key.
+/// An `=` inside a nested template or link makes the segment positional, with no key.
 fn split_field(segment: &str) -> Option<(&str, &str)> {
     let eq_pos = segment.find('=')?;
     let key = &segment[..eq_pos];
@@ -133,8 +122,7 @@ fn split_field(segment: &str) -> Option<(&str, &str)> {
     Some((key.trim(), segment[eq_pos + 1..].trim()))
 }
 
-/// Splits on `|` outside any nested `{{ }}` template or `[[ ]]` link, so a
-/// piped link such as `[[London|London, England]]` stays in one segment.
+/// Splits on `|` at depth zero, so `[[London|London, England]]` stays in one segment.
 fn split_at_depth_zero(content: &str) -> Vec<&str> {
     let mut segments = Vec::new();
     let bytes = content.as_bytes();

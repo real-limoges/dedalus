@@ -1,8 +1,5 @@
-//! Streaming XML parser with BZ2 decompression.
-//!
-//! `PageParser<R>` implements `Iterator<Item = WikiPage>` over any `Read` source
-//! using a state machine over `quick-xml` events. `WikiReader` wraps it with BZ2
-//! decompression, using `lbzip2` or `pbzip2` from `PATH` when one is present.
+//! Streaming `quick-xml` page parser, and `WikiReader`, which feeds it from a
+//! bz2 dump (through `lbzip2` or `pbzip2` when one is on `PATH`).
 
 use crate::models::{PageType, WikiPage};
 use anyhow::{Context, Result};
@@ -39,17 +36,13 @@ impl Read for DecompressSource {
     }
 }
 
-/// Reads `WikiPage` items from a MediaWiki XML stream over any `Read` source.
-///
-/// Iteration ends at end of input or at the first XML or read error. The two
-/// look the same to a `for` loop, so callers that must not accept truncated
-/// input check `error()` afterwards.
+/// An error ends iteration just like end of input, so callers that must not
+/// accept truncated input check `error()` afterward.
 pub struct PageParser<R: Read> {
     reader: Reader<BufReader<R>>,
     buf: Vec<u8>,
-    /// The escaped text of the field being read. quick-xml reports an entity
-    /// such as `&amp;` as its own event between pieces of text, so a field's
-    /// text is gathered here and decoded once, at its closing tag.
+    /// Still escaped: quick-xml reports an entity as its own event, so the
+    /// field is decoded once, at its closing tag.
     field_text: String,
     skip_text: bool,
     pub(crate) skip_timestamp: bool,
@@ -57,7 +50,6 @@ pub struct PageParser<R: Read> {
     error: Option<String>,
 }
 
-/// The element whose text is currently being read.
 #[derive(Clone, Copy, PartialEq)]
 enum Field {
     Title,
@@ -67,9 +59,7 @@ enum Field {
     Text,
 }
 
-/// Values collected for the `<page>` being parsed. Replaced with a fresh
-/// value at every `<page>` boundary, so a malformed page cannot leak its id,
-/// redirect target or text into the next one.
+/// Replaced at every `<page>`, so a malformed page cannot leak into the next.
 #[derive(Default)]
 struct PageFields {
     id: Option<u32>,
@@ -81,14 +71,12 @@ struct PageFields {
 }
 
 impl PageFields {
-    /// False once the page has shown it will not be an article: a namespace
-    /// other than 0, or a `<redirect>`. Both come before `<text>` in a dump,
-    /// so the text of such a page need not be decoded at all.
+    /// `<ns>` and `<redirect>` come before `<text>`, so a non-article's text
+    /// is never decoded.
     fn may_be_article(&self) -> bool {
         self.redirect_target.is_none() && matches!(self.ns, None | Some(0))
     }
 
-    /// Builds the page, or `None` if the id or title is missing.
     fn into_page(self) -> Option<WikiPage> {
         let id = self.id?;
         let title = self.title?;
@@ -120,9 +108,6 @@ impl<R: Read> PageParser<R> {
     pub fn new(source: R, skip_text: bool) -> Self {
         let buf_reader = BufReader::with_capacity(256 * 1024, source);
         let mut xml_reader = Reader::from_reader(buf_reader);
-        // Text is trimmed per field in `store_field`, not here: the reader
-        // trims each piece of text on its own, which would drop the spaces
-        // around an entity (`a &amp; b`).
         xml_reader.config_mut().check_end_names = false;
         Self {
             reader: xml_reader,
@@ -140,20 +125,17 @@ impl<R: Read> PageParser<R> {
         self
     }
 
-    /// The XML or read error that ended iteration early, if any.
     #[must_use]
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
 
-    /// True once the parser has read to the end of its input.
     #[must_use]
     pub fn reached_eof(&self) -> bool {
         self.reached_eof
     }
 }
 
-/// Which element's text to capture, given the parser's skip settings.
 fn field_for(
     name: &str,
     fields: &PageFields,
@@ -162,8 +144,7 @@ fn field_for(
 ) -> Option<Field> {
     match name {
         "title" => Some(Field::Title),
-        // The first <id> in a page is the page id; later ones belong to
-        // the revision and contributor.
+        // Later <id>s belong to the revision and contributor.
         "id" if fields.id.is_none() => Some(Field::Id),
         "ns" => Some(Field::Ns),
         "timestamp" if !skip_timestamp => Some(Field::Timestamp),
@@ -176,10 +157,10 @@ fn is_xml_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\r' | '\n')
 }
 
-/// Stores one field's gathered text, still escaped, into `fields`. Text that
-/// is empty after trimming leaves the field unset, and so does text with an
-/// entity that cannot be decoded.
+/// Empty text, or an entity that cannot be decoded, leaves the field unset.
 fn store_field(field: Field, escaped: &str, fields: &mut PageFields) {
+    // Trimmed once per field: trimming each text event would drop the spaces
+    // around an entity (`a &amp; b`).
     let escaped = escaped.trim_matches(is_xml_whitespace);
     if escaped.is_empty() {
         return;
@@ -193,8 +174,7 @@ fn store_field(field: Field, escaped: &str, fields: &mut PageFields) {
     }
 }
 
-/// The `title` attribute of a `<redirect>` element, with XML entities decoded
-/// (`AT&amp;T` becomes `AT&T`).
+/// Entities decoded: `AT&amp;T` becomes `AT&T`.
 fn redirect_title(e: &quick_xml::events::BytesStart<'_>) -> Option<String> {
     let attr = e.try_get_attribute("title").ok()??;
     let title = match attr.normalized_value(XmlVersion::Implicit1_0) {
@@ -216,8 +196,7 @@ impl<R: Read> Iterator for PageParser<R> {
         let mut reading: Option<Field> = None;
 
         loop {
-            // quick-xml appends to the buffer, so clear it before every event,
-            // including the one after a page was returned.
+            // quick-xml appends to the buffer.
             self.buf.clear();
             match self.reader.read_event_into(&mut self.buf) {
                 Ok(Event::Start(e)) => match e.name().as_ref() {
@@ -283,10 +262,7 @@ impl<R: Read> Iterator for PageParser<R> {
     }
 }
 
-/// Reads a bz2-compressed Wikipedia dump as an `Iterator<Item = WikiPage>`.
-///
-/// Decompresses with `lbzip2` or `pbzip2` when one is on `PATH`, since both
-/// run in parallel. Otherwise it uses the in-process `MultiBzDecoder`.
+/// Prefers `lbzip2` or `pbzip2` (both parallel), otherwise `MultiBzDecoder`.
 pub struct WikiReader {
     parser: PageParser<DecompressSource>,
     _child: Option<Child>,
@@ -357,7 +333,6 @@ impl WikiReader {
         self
     }
 
-    /// Opens the dump with in-process decompression, without looking for an external tool.
     #[cfg(test)]
     fn new_inprocess(path: &str, skip_text: bool) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("Could not open file: {}", path))?;
@@ -372,13 +347,9 @@ impl WikiReader {
 }
 
 impl WikiReader {
-    /// Reports how iteration ended. Call it after the loop over pages.
-    ///
-    /// Fails if the XML was malformed or unreadable, or if the external
-    /// decompressor exited with an error after the parser reached end of input
-    /// (a truncated or corrupt dump looks like a clean end to the parser). If
-    /// the caller stopped early, the decompressor is stopped and that is not
-    /// an error.
+    /// Call after the loop over pages.
+    /// A truncated dump looks like a clean end to the parser, so a nonzero
+    /// decompressor exit fails here; stopping early is not an error.
     pub fn finish(mut self) -> Result<()> {
         if let Some(error) = self.parser.error() {
             anyhow::bail!("Dump could not be read to the end: {error}");

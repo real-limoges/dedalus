@@ -1,33 +1,6 @@
-//! Integration tests for the whole pipeline: bz2-compressed XML in, then CSV extraction
-//! and JSON blobs, then merge, analytics and the DuckDB load. The sections:
-//!
-//! - Parser: XML parsing, bz2 decompression, page type classification.
-//! - Index: title-to-id mapping and redirect chain resolution.
-//! - Extraction: CSV output, exact edges, JSON blobs, abstracts.
-//! - Features: categories, images, external links, infoboxes, "See also" sections.
-//! - Sharding: how CSV rows spread across shards for parallel extraction.
-//! - Resume and limits: crash recovery, and exact page limits across chunks.
-//! - End to end: extract, merge, analytics and the load into DuckDB.
-//!
-//! # Test Strategy
-//!
-//! Most tests share the `sample_xml()` fixture, a minimal dump with articles, a redirect
-//! and special pages, so an expected value in one test can be traced to the same input
-//! as the others.
-//!
-//! - `create_bz2_xml(sample_xml())` gives a temporary bz2 file.
-//! - The index is built before extraction, since extraction needs it to resolve redirects.
-//! - Assertions check that each output file exists and what it contains.
-//! - Counters in the stats are compared with the extracted articles, edges and categories.
-//! - Each test writes to its own `TempDir`.
-//!
-//! # Sample Data
-//!
-//! - 2 articles: "Rust (programming language)" and "Python (programming language)".
-//! - 1 redirect: "Rust" to "Rust (programming language)".
-//! - 2 special pages: "File:Rust logo.svg" and "Category:Programming languages".
-//! - The articles carry wikilinks, categories, infoboxes, "See also" sections, images
-//!   and external links.
+//! The whole pipeline, from bz2 XML through extraction, merge, analytics and the DuckDB load.
+//! Most tests share `sample_xml()`, so every expected value traces to one input:
+//! 2 articles, 1 redirect ("Rust") and 2 special pages (a File and a Category).
 
 use bzip2::Compression;
 use bzip2::write::BzEncoder;
@@ -42,8 +15,6 @@ use dedalus::parser::WikiReader;
 use std::io::Write;
 use tempfile::{NamedTempFile, TempDir};
 
-/// Compresses `xml` with bz2 into a temporary file, the way a real dump is stored.
-/// The file is deleted when the returned `NamedTempFile` drops.
 fn create_bz2_xml(xml: &str) -> NamedTempFile {
     let mut encoder = BzEncoder::new(Vec::new(), Compression::fast());
     encoder.write_all(xml.as_bytes()).unwrap();
@@ -55,8 +26,6 @@ fn create_bz2_xml(xml: &str) -> NamedTempFile {
     tmp
 }
 
-/// Sample Wikipedia XML with articles, redirects, special pages, categories,
-/// infoboxes, see-also sections, images, and external links.
 fn sample_xml() -> &'static str {
     r#"<mediawiki>
         <page>
@@ -137,7 +106,6 @@ Some refs.
     </mediawiki>"#
 }
 
-/// An `ExtractionConfig` with the settings most tests share.
 fn make_config<'a>(
     input_path: &'a str,
     output_dir: &'a str,
@@ -233,7 +201,6 @@ fn index_builds_from_dump() {
     let tmp = create_bz2_xml(sample_xml());
     let index = WikiIndex::build(tmp.path().to_str().unwrap()).unwrap();
 
-    // Direct article lookup
     assert_eq!(index.resolve_id("Rust (programming language)"), Some(1));
     assert_eq!(index.resolve_id("Python (programming language)"), Some(2));
 }
@@ -243,7 +210,6 @@ fn index_resolves_redirects() {
     let tmp = create_bz2_xml(sample_xml());
     let index = WikiIndex::build(tmp.path().to_str().unwrap()).unwrap();
 
-    // "Rust" redirects to "Rust (programming language)" which has id 1
     assert_eq!(index.resolve_id("Rust"), Some(1));
 }
 
@@ -252,7 +218,6 @@ fn index_returns_none_for_special_pages() {
     let tmp = create_bz2_xml(sample_xml());
     let index = WikiIndex::build(tmp.path().to_str().unwrap()).unwrap();
 
-    // Special pages (File:, Category:) are not indexed as articles
     assert_eq!(index.resolve_id("File:Rust logo.svg"), None);
     assert_eq!(index.resolve_id("Category:Programming languages"), None);
 }
@@ -356,7 +321,6 @@ fn extraction_writes_json_blobs() {
 
     assert!(stats.blobs() >= 1);
 
-    // Page id 1 lands in shard 001, and its blob must parse as JSON.
     let blob_path = output_dir.path().join("blobs/001/1.json");
     assert!(
         blob_path.exists(),
@@ -368,7 +332,6 @@ fn extraction_writes_json_blobs() {
     let blob: ArticleBlob = serde_json::from_str(&blob_content).unwrap();
     assert_eq!(blob.id, 1);
     assert_eq!(blob.title, "Rust (programming language)");
-    // `abstract_text` holds the lead section, not the whole article.
     assert!(blob.abstract_text.contains("systems programming language"));
 }
 
@@ -388,7 +351,6 @@ fn extraction_dry_run_writes_no_files() {
     );
     let stats = run_extraction(&config).unwrap();
 
-    // A dry run still counts pages, but writes no blobs.
     assert_eq!(stats.articles(), 2);
 
     assert_eq!(stats.blobs(), 0);
@@ -412,8 +374,7 @@ fn extraction_respects_limit() {
     );
     let stats = run_extraction(&config).unwrap();
 
-    // The limit counts every page read, whatever its type, so a limit of 1
-    // allows at most one article.
+    // The limit counts pages of every type, not articles.
     assert!(stats.articles() <= 1);
 }
 
@@ -652,7 +613,6 @@ fn extraction_finds_see_also_edges() {
     );
     let stats = run_extraction(&config).unwrap();
 
-    // Rust has a "See also" section with Python.
     assert!(stats.see_also_edges() >= 1);
 
     let edges_path = output_dir.path().join("edges.csv");
@@ -676,8 +636,7 @@ fn edges_exclude_namespace_links() {
     );
     run_extraction(&config).unwrap();
 
-    // The dump holds a File: page (id 4) and a Category: page (id 5), and
-    // the Rust article links to both; neither may become an edge target.
+    // Rust links to the File: page (id 4) and the Category: page (id 5).
     let mut rdr = csv::Reader::from_path(output_dir.path().join("edges.csv")).unwrap();
     for record in rdr.records() {
         let target: u32 = record.unwrap().get(1).unwrap().parse().unwrap();
@@ -745,7 +704,6 @@ fn sharded_csv_produces_numbered_files() {
 
     assert_eq!(stats.articles(), 2);
 
-    // With 4 CSV shards, every type gets 4 numbered files and no unnumbered one.
     assert!(!output_dir.path().join("nodes.csv").exists());
     assert!(!output_dir.path().join("edges.csv").exists());
 
@@ -765,7 +723,6 @@ fn sharded_csv_produces_numbered_files() {
         }
     }
 
-    // Every shard has its own header.
     for shard in 0..4u32 {
         let path = output_dir.path().join(format!("nodes_{:03}.csv", shard));
         let content = std::fs::read_to_string(&path).unwrap();
@@ -773,7 +730,6 @@ fn sharded_csv_produces_numbered_files() {
         assert!(lines[0].contains("id:ID"), "Shard {} missing header", shard);
     }
 
-    // Between them, the shards hold the 2 articles.
     let mut total_records = 0;
     for shard in 0..4u32 {
         let path = output_dir.path().join(format!("nodes_{:03}.csv", shard));
@@ -799,7 +755,6 @@ fn single_csv_shard_produces_original_filenames() {
     );
     run_extraction(&config).unwrap();
 
-    // One CSV shard writes the unnumbered names and no numbered ones.
     assert!(output_dir.path().join("nodes.csv").exists());
     assert!(output_dir.path().join("edges.csv").exists());
     assert!(output_dir.path().join("categories.csv").exists());
@@ -821,8 +776,7 @@ fn single_csv_shard_produces_original_filenames() {
 // Resume tests
 // ---------------------------------------------------------------------------
 
-/// A dump of `n` articles, each linking to the next and filed in one of three
-/// categories, so every chunk writes nodes, edges and category rows.
+/// Each page links to the next and has one of three categories, so every chunk writes every row type.
 fn chain_xml(n: u32) -> String {
     let pages: String = (1..=n)
         .map(|id| {

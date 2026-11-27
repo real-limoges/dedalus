@@ -1,13 +1,8 @@
-//! Load pass: copies the merged CSVs into a DuckDB database file.
+//! Load pass: one DuckDB table per merged CSV, with explicit column types so
+//! the typed headers (`id:ID`, `:START_ID`) are not parsed.
 //!
-//! Each CSV type becomes one table, read with DuckDB's `read_csv` and explicit
-//! column types, so the typed headers (`id:ID`, `:START_ID`) are not parsed.
-//! `analytics.csv` becomes the `analytics` table when it exists.
-//!
-//! The database is built in a `.tmp` file and renamed over the target only
-//! once every table is loaded, so a load that fails while building leaves any
-//! earlier database untouched. The old database is removed just before the
-//! rename, so a failed rename does lose it.
+//! Built in `<db>.tmp` and renamed, so a failed build keeps the old database.
+//! The old one is removed just before the rename, so a failed rename loses it.
 
 use crate::analytics::ANALYTICS_FILE;
 use crate::csv_util::{self, CsvLayout, CsvType};
@@ -18,22 +13,19 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tracing::info;
 
-/// Default database file name, relative to the output directory.
+/// Relative to the output directory.
 pub const DEFAULT_DB_FILE: &str = "wikipedia.duckdb";
 
-/// Configuration for the load step.
 #[derive(Debug, Clone)]
 pub struct LoadConfig {
-    /// Directory holding the merged CSVs.
     pub output_dir: String,
-    /// Database file; relative paths are taken from `output_dir`.
+    /// Relative paths are taken from `output_dir`.
     pub db_path: String,
-    /// Replace an existing database instead of refusing to.
+    /// Otherwise an existing database is refused.
     pub replace: bool,
 }
 
 impl LoadConfig {
-    /// A config for `output_dir` with the default database path.
     pub fn new(output_dir: &str) -> Self {
         Self {
             output_dir: output_dir.to_string(),
@@ -42,7 +34,6 @@ impl LoadConfig {
         }
     }
 
-    /// The database path, resolved against the output directory.
     pub fn resolved_db_path(&self) -> PathBuf {
         let path = Path::new(&self.db_path);
         if path.is_absolute() {
@@ -53,23 +44,20 @@ impl LoadConfig {
     }
 }
 
-/// What a load wrote.
 #[derive(Debug)]
 pub struct LoadStats {
     pub db_path: PathBuf,
-    /// Each table created, with its row count, in load order.
+    /// Table name and row count, in load order.
     pub tables: Vec<(&'static str, u64)>,
     pub elapsed_secs: f64,
 }
 
-/// One table and the CSV it is read from.
 struct TableSpec {
     name: &'static str,
     file: String,
-    /// The CSV's columns, as a DuckDB struct literal of name to type.
+    /// A DuckDB struct literal of column name to type.
     columns: &'static str,
-    /// The columns kept in the table. The constant `:LABEL` and `:TYPE`
-    /// columns are dropped, except `:TYPE` on `links`, where it varies.
+    /// Drops the constant `:LABEL` and `:TYPE` columns; `links` keeps `:TYPE`, where it varies.
     select: &'static str,
 }
 
@@ -134,7 +122,7 @@ fn analytics_spec() -> TableSpec {
     }
 }
 
-/// Loads the merged CSVs (and `analytics.csv`, if present) into DuckDB.
+/// `analytics.csv` is loaded when present.
 pub fn run_load(config: &LoadConfig) -> Result<LoadStats> {
     let start = Instant::now();
     let output_dir = &config.output_dir;
@@ -183,15 +171,13 @@ pub fn run_load(config: &LoadConfig) -> Result<LoadStats> {
     })
 }
 
-/// Creates every table in a new database at `path`. Returns row counts.
 fn build_database(
     path: &Path,
     output_dir: &str,
     specs: &[TableSpec],
 ) -> Result<Vec<(&'static str, u64)>> {
     let conn = Connection::open(path)?;
-    // Row order inside a table carries no meaning here, and keeping it would
-    // stop DuckDB from reading each CSV in parallel and cost memory.
+    // Row order means nothing here, and keeping it stops DuckDB reading CSVs in parallel.
     conn.execute_batch("SET preserve_insertion_order = false;")?;
     let mut tables = Vec::with_capacity(specs.len());
     for spec in specs {
@@ -217,7 +203,6 @@ fn build_database(
     Ok(tables)
 }
 
-/// A SQL string literal for `s`.
 fn sql_string(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
@@ -228,7 +213,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Removes a database file and its write-ahead log, if they exist.
+/// Also removes the `.wal` file.
 fn remove_database_files(path: &Path) -> Result<()> {
     for file in [path.to_path_buf(), with_suffix(path, ".wal")] {
         if file.exists() {

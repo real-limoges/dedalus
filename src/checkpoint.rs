@@ -1,13 +1,6 @@
-//! Extraction checkpoints for resumable processing.
-//!
-//! Extraction reads the dump in chunks and saves a checkpoint after each chunk
-//! has been fully written and flushed. A checkpoint records how far into the
-//! dump the run got (`ResumePoint`) and the length of every CSV file at that
-//! moment. Resuming cuts each CSV back to its recorded length, which discards
-//! any rows written after the checkpoint. The run then continues from the
-//! resume point, so no page is skipped and none is written twice.
-//!
-//! Checkpoints are written atomically and removed when a run completes.
+//! Extraction checkpoints, saved after each chunk is flushed.
+//! Resuming truncates each CSV to its recorded length, then continues from the
+//! `ResumePoint`, so no page is skipped or written twice.
 
 use crate::atomic_file::write_atomically;
 use crate::config::CHECKPOINT_VERSION;
@@ -19,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use tracing::{debug, info, warn};
 
-/// The extraction counters as saved in a checkpoint.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CheckpointStats {
     pub articles_processed: u64,
@@ -37,15 +29,11 @@ pub struct CheckpointStats {
 /// How far into the dump a run has fully written its output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResumePoint {
-    /// Reading a standard dump front to back: this many pages are done.
     AfterPages(u64),
-    /// Reading a multistream dump: the first this-many streams are done.
     AfterStreams(usize),
 }
 
-/// What a checkpoint belongs to. A checkpoint is only used by a run with an
-/// identical identity: same dump (path, size and modification time), same
-/// output directory, same sharding, and same reading mode.
+/// A checkpoint is used only by a run with an identical identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunIdentity {
     pub input_path: String,
@@ -58,7 +46,6 @@ pub struct RunIdentity {
 }
 
 impl RunIdentity {
-    /// Describes a run over `input_path`, reading the dump's size and mtime.
     pub fn of(
         input_path: &str,
         output_dir: &str,
@@ -86,34 +73,30 @@ impl RunIdentity {
     }
 }
 
-/// A saved extraction checkpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Checkpoint {
     pub version: u32,
     pub identity: RunIdentity,
     pub resume_point: ResumePoint,
-    /// Pages read from the start of the dump, for `--limit`.
+    /// Counted from the start of the dump, for `--limit`.
     pub pages_read: u64,
-    /// Every CSV file's name and byte length when the checkpoint was taken.
     pub csv_lengths: Vec<(String, u64)>,
     pub stats: CheckpointStats,
 }
 
-/// Returns the path to the checkpoint file for a given output directory.
 #[must_use]
 pub fn checkpoint_path(output_dir: &str) -> PathBuf {
     Path::new(output_dir).join("checkpoint.bin")
 }
 
-/// Loads the checkpoint in the output directory if it belongs to this run.
 pub fn load_if_valid(identity: &RunIdentity) -> Result<Option<Checkpoint>> {
     let path = checkpoint_path(&identity.output_dir);
     if !path.exists() {
         return Ok(None);
     }
 
-    // Decoding from the whole file bounds every length prefix by the file's
-    // size, so a corrupt checkpoint cannot ask for an outsized allocation.
+    // Decoding from the whole file bounds every length prefix by its size,
+    // so a corrupt checkpoint cannot ask for an outsized allocation.
     let bytes = fs::read(&path).context("Failed to read checkpoint file")?;
 
     let checkpoint: Checkpoint = match postcard::take_from_bytes(&bytes) {
@@ -157,7 +140,6 @@ pub fn load_if_valid(identity: &RunIdentity) -> Result<Option<Checkpoint>> {
     Ok(Some(checkpoint))
 }
 
-/// Removes the checkpoint file for the given output directory.
 pub fn clear(output_dir: &str) -> Result<()> {
     let path = checkpoint_path(output_dir);
     if path.exists() {
@@ -168,7 +150,6 @@ pub fn clear(output_dir: &str) -> Result<()> {
     Ok(())
 }
 
-/// Saves checkpoints for one run.
 #[derive(Debug)]
 pub struct CheckpointManager {
     identity: RunIdentity,
@@ -180,8 +161,7 @@ impl CheckpointManager {
         Self { identity }
     }
 
-    /// Writes a checkpoint. Call only after every row and blob up to
-    /// `resume_point` has been written and flushed.
+    /// Call only after everything up to `resume_point` is written and flushed.
     pub fn save(
         &self,
         resume_point: ResumePoint,
@@ -208,7 +188,6 @@ impl CheckpointManager {
         Ok(())
     }
 
-    /// Removes the checkpoint file (called after successful extraction).
     pub fn clear(&self) -> Result<()> {
         clear(&self.identity.output_dir)
     }

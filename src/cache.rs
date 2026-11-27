@@ -1,8 +1,5 @@
-//! Index persistence using `postcard` serialization.
-//!
-//! Saves and loads `WikiIndex` as `index.cache`. A cache is used only when its
-//! `CACHE_VERSION`, input path, and the input's mtime and size all match.
-//! `IndexCacheSer` borrows the maps, so writing does not clone ~17M strings.
+//! `WikiIndex` saved as `index.cache` with `postcard`.
+//! A cache is used only when its version, input path, mtime and size all match.
 
 use crate::atomic_file::write_atomically;
 use crate::config::CACHE_VERSION;
@@ -15,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use tracing::{info, warn};
 
-/// Metadata stored alongside the cached index for staleness validation.
 #[derive(Serialize, Deserialize)]
 pub struct CacheMetadata {
     pub version: u32,
@@ -26,9 +22,8 @@ pub struct CacheMetadata {
     pub redirect_count: usize,
 }
 
-/// The cache as read back. postcard writes a map exactly as it writes a
-/// sequence of pairs, so the maps are read as `Vec`s and then built with
-/// their exact capacity, rather than grown (and rehashed) one entry at a time.
+/// postcard writes a map as a sequence of pairs, so reading `Vec`s lets
+/// `to_map` build each map at its exact capacity instead of rehashing.
 #[derive(Deserialize)]
 struct IndexCacheDe {
     metadata: CacheMetadata,
@@ -36,7 +31,7 @@ struct IndexCacheDe {
     redirects: Vec<(String, u32)>,
 }
 
-/// Borrows the index data to avoid cloning ~17M strings during serialization.
+/// Borrows the maps so writing does not clone ~17M strings.
 #[derive(Serialize)]
 struct IndexCacheSer<'a> {
     metadata: CacheMetadata,
@@ -50,7 +45,6 @@ fn to_map(pairs: Vec<(String, u32)>) -> FxHashMap<String, u32> {
     map
 }
 
-/// Returns the path to the index cache file for a given output directory.
 #[must_use]
 pub fn cache_path(output_dir: &str) -> PathBuf {
     Path::new(output_dir).join("index.cache")
@@ -69,15 +63,13 @@ fn get_input_metadata(input_path: &str) -> Result<(u64, u64)> {
     Ok((mtime, size))
 }
 
-/// Returns `Ok(Some(index))` if the cache is valid. Returns `Ok(None)` if it is
-/// missing, corrupt, has trailing bytes, or is stale.
+/// `Ok(None)` when the cache is missing, corrupt, has trailing bytes, or is stale.
 pub fn try_load_index(cache_path: &Path, input_path: &str) -> Result<Option<WikiIndex>> {
     if !cache_path.exists() {
         return Ok(None);
     }
 
-    // Decoding from the whole file bounds every length prefix by the file's
-    // size, so a corrupt cache cannot ask for an outsized allocation.
+    // Decoding from the whole file bounds every length prefix by its size.
     let bytes = fs::read(cache_path).context("Failed to read cache file")?;
 
     let cache: IndexCacheDe = match postcard::take_from_bytes(&bytes) {
@@ -137,7 +129,6 @@ pub fn try_load_index(cache_path: &Path, input_path: &str) -> Result<Option<Wiki
     )))
 }
 
-/// Serializes the index by reference (no cloning) and writes atomically via rename.
 pub fn save_index(index: &WikiIndex, input_path: &str, output_dir: &str) -> Result<()> {
     let path = cache_path(output_dir);
 

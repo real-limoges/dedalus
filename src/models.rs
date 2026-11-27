@@ -1,15 +1,9 @@
 //! Core data types for the extraction pipeline.
-//!
-//! `WikiPage` is one page parsed from the XML, and `PageType` says whether it is an
-//! article, a redirect or a special page.
-//! `EdgeType` is `LinksTo` or `SeeAlso`.
-//! `ArticleBlob` is the per-article JSON; empty fields are left out of it.
 
 use crate::infobox::Infobox;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// The type of a Wikipedia page parsed from a dump.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageType {
     Article,
@@ -27,22 +21,17 @@ impl fmt::Display for PageType {
     }
 }
 
-/// A single page extracted from a Wikipedia XML dump.
 #[derive(Debug, Clone)]
 pub struct WikiPage {
     pub id: u32,
     pub title: String,
     pub page_type: PageType,
-    /// `None` during the indexing pass (skip_text mode), and for redirects and
-    /// pages outside namespace 0, whose text is never used.
+    /// `None` in the indexing pass, and for redirects and pages outside namespace 0.
     pub text: Option<String>,
-    /// Namespace number from the `<ns>` tag.
     pub ns: Option<i32>,
-    /// Revision timestamp from the `<timestamp>` tag.
     pub timestamp: Option<String>,
 }
 
-/// Type of edge between two Wikipedia articles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum EdgeType {
     LinksTo,
@@ -70,7 +59,7 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-/// Enriched article content written as a JSON blob per article.
+/// One article's JSON blob; empty fields are left out.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ArticleBlob {
     pub id: u32,
