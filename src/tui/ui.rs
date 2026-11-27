@@ -1,8 +1,4 @@
-//! Rendering for the three TUI screens (config, progress, done).
-//!
-//! The config screen is a tabbed form per operation. The progress screen shows
-//! live stats, a progress bar when a page limit is set, and a scrollable log.
-//! The done screen shows a summary of the run.
+//! Rendering for the config, progress and done screens.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -12,7 +8,6 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Tabs};
 
 use super::app::*;
 
-/// Draws whichever screen is current.
 pub fn draw(f: &mut Frame, app: &App) {
     match app.screen {
         Screen::Config => draw_config(f, app),
@@ -31,7 +26,6 @@ fn draw_config(f: &mut Frame, app: &App) {
         ])
         .split(f.area());
 
-    // Operation tabs
     let titles: Vec<Line> = Operation::all()
         .iter()
         .map(|op| Line::from(op.label()))
@@ -55,7 +49,6 @@ fn draw_config(f: &mut Frame, app: &App) {
         );
     f.render_widget(tabs, chunks[0]);
 
-    // Form fields
     match app.operation {
         Operation::Extract => draw_extract_form(f, app, chunks[1]),
         Operation::Load => draw_load_form(f, app, chunks[1]),
@@ -63,7 +56,6 @@ fn draw_config(f: &mut Frame, app: &App) {
         Operation::MergeCsvs => draw_merge_form(f, app, chunks[1]),
     }
 
-    // Status bar
     let status_text = if let Some(ref err) = app.error_message {
         Span::styled(format!("  Error: {}", err), Style::default().fg(Color::Red))
     } else {
@@ -229,7 +221,6 @@ fn draw_progress(f: &mut Frame, app: &App) {
         ])
         .split(f.area());
 
-    // Header with phase and elapsed
     let elapsed = app
         .start_time
         .map(|t| {
@@ -277,7 +268,6 @@ fn draw_progress(f: &mut Frame, app: &App) {
     draw_stats_panel(f, app, chunks[1]);
     draw_log_panel(f, app, chunks[2]);
 
-    // Controls
     let controls_text = if app.operation == Operation::Extract {
         "  [c: Cancel after the current chunk]"
     } else {
@@ -347,7 +337,6 @@ fn draw_stats_panel(f: &mut Frame, app: &App, area: Rect) {
         ]),
     ];
 
-    // Progress bar if limit is set
     let mut all_lines = lines;
     if !app.extract_config.limit.is_empty()
         && let Ok(limit) = app.extract_config.limit.parse::<u64>()
@@ -428,7 +417,6 @@ fn draw_done(f: &mut Frame, app: &App, outcome: Outcome) {
     .block(Block::default().borders(Borders::ALL).title(border_title));
     f.render_widget(title, chunks[0]);
 
-    // Summary
     let mut lines = Vec::new();
     if let Ok(err) = app.worker_error.lock()
         && let Some(ref e) = *err

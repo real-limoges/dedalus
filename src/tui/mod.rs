@@ -1,8 +1,4 @@
-//! Interactive terminal UI for configuring and monitoring Dedalus operations.
-//!
-//! Extract, merge-csvs, analytics and load each get a form. While an operation
-//! runs, the TUI shows its progress, live extraction stats and the log as it
-//! streams in. Built on `ratatui` and `crossterm`.
+//! Interactive terminal UI: a form per operation, then live stats and the log while it runs.
 
 pub mod app;
 pub mod event;
@@ -30,11 +26,6 @@ use app::{App, Operation, Outcome, Screen};
 use event::{AppEvent, EventHandler};
 use logging::TuiLogLayer;
 
-/// Launches the interactive TUI, taking over the terminal until the user quits.
-///
-/// Installs a `tracing` subscriber that writes log lines to the shared buffer
-/// behind the log panel, switches to the alternate screen, and runs the event
-/// loop.
 pub fn run_tui() -> Result<()> {
     let logs: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
     let log_layer = TuiLogLayer::new(Arc::clone(&logs));
@@ -44,8 +35,7 @@ pub fn run_tui() -> Result<()> {
         .with(log_layer)
         .init();
 
-    // Restore the terminal before any panic message is printed, so a panic
-    // (which aborts in release builds) does not leave the shell in raw mode.
+    // A panic aborts in release builds; restore first so the shell is not left in raw mode.
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
@@ -69,7 +59,7 @@ pub fn run_tui() -> Result<()> {
     result
 }
 
-/// Leaves raw mode and the alternate screen. Safe to call more than once.
+/// Safe to call more than once.
 fn restore_terminal() {
     let _ = terminal::disable_raw_mode();
     let _ = execute!(io::stdout(), LeaveAlternateScreen);
@@ -110,10 +100,7 @@ fn run_app(
     }
 }
 
-/// Handles a key on the config screen. Returns `true` to quit.
-///
-/// Esc always quits; `q` quits only when the selected field is not a text
-/// field, so a path such as `/data/qwiki` can be typed.
+/// Returns `true` to quit. `q` quits only outside a text field, so a path like `/data/qwiki` can be typed.
 fn handle_config_key(app: &mut App, code: KeyCode) -> bool {
     match code {
         KeyCode::Esc => return true,
@@ -228,8 +215,7 @@ fn handle_tick(app: &mut App) {
     app.screen = Screen::Done(outcome);
 }
 
-/// The summary line for the Done screen. A failed run has none, since its
-/// error is drawn from `worker_error`.
+/// A failed run has none; its error is drawn from `worker_error`.
 fn done_message(operation: Operation, outcome: Outcome) -> String {
     match (outcome, operation) {
         (Outcome::Failed, _) => String::new(),

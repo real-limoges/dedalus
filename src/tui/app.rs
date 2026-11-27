@@ -1,7 +1,4 @@
-//! TUI application state and configuration types.
-//!
-//! Holds the state of the three screens (config, progress, done), a form for
-//! each operation, the field order used for navigation, and form validation.
+//! TUI state: the three screens, a form per operation, and form validation.
 
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
@@ -11,27 +8,22 @@ use std::time::Instant;
 use crate::extract::ExtractReport;
 use crate::stats::ExtractionStats;
 
-/// Which screen the TUI is currently displaying.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Config,
     Progress,
-    /// The Done screen carries how the operation ended, so its title cannot
-    /// disagree with the run.
+    /// Carries the outcome, so the Done title cannot disagree with the run.
     Done(Outcome),
 }
 
-/// How a finished operation ended.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Completed,
-    /// Extraction stopped at the user's request; a checkpoint allows a resume.
     Canceled,
-    /// The worker returned an error or panicked; the error is in `worker_error`.
+    /// The error is in `worker_error`.
     Failed,
 }
 
-/// Which Dedalus operation the user has selected in the config screen.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     Extract,
@@ -41,7 +33,6 @@ pub enum Operation {
 }
 
 impl Operation {
-    /// Returns the display label for this operation (used in tab headers).
     pub fn label(&self) -> &str {
         match self {
             Operation::Extract => "Extract",
@@ -51,7 +42,7 @@ impl Operation {
         }
     }
 
-    /// Returns all available operations in tab order, which is pipeline order.
+    /// Tab order, which is pipeline order.
     pub fn all() -> &'static [Operation] {
         &[
             Operation::Extract,
@@ -62,7 +53,6 @@ impl Operation {
     }
 }
 
-/// Navigable fields in the Extract configuration form.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ExtractField {
     Input,
@@ -77,7 +67,6 @@ pub enum ExtractField {
     Clean,
 }
 
-/// Navigable fields in the Analytics configuration form.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AnalyticsField {
     Output,
@@ -85,7 +74,6 @@ pub enum AnalyticsField {
     Damping,
 }
 
-/// Navigable fields in the Load configuration form.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LoadField {
     Output,
@@ -93,13 +81,11 @@ pub enum LoadField {
     Clean,
 }
 
-/// Navigable fields in the MergeCsvs configuration form.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MergeField {
     Output,
 }
 
-/// Ordered list of Extract form fields for UI navigation.
 pub static EXTRACT_FIELDS: &[ExtractField] = &[
     ExtractField::Input,
     ExtractField::Output,
@@ -113,20 +99,16 @@ pub static EXTRACT_FIELDS: &[ExtractField] = &[
     ExtractField::Clean,
 ];
 
-/// Ordered list of Analytics form fields for UI navigation.
 pub static ANALYTICS_FIELDS: &[AnalyticsField] = &[
     AnalyticsField::Output,
     AnalyticsField::PageRankIterations,
     AnalyticsField::Damping,
 ];
 
-/// Ordered list of Load form fields for UI navigation.
 pub static LOAD_FIELDS: &[LoadField] = &[LoadField::Output, LoadField::DbPath, LoadField::Clean];
 
-/// Ordered list of MergeCsvs form fields for UI navigation.
 pub static MERGE_FIELDS: &[MergeField] = &[MergeField::Output];
 
-/// Form state for the Extract operation's configuration fields.
 pub struct ExtractConfig {
     pub input: String,
     pub output: String,
@@ -157,7 +139,6 @@ impl Default for ExtractConfig {
     }
 }
 
-/// Form state for the Analytics operation's configuration fields.
 pub struct AnalyticsConfigTui {
     pub output: String,
     pub pagerank_iterations: String,
@@ -174,7 +155,6 @@ impl Default for AnalyticsConfigTui {
     }
 }
 
-/// Form state for the Load operation's configuration fields.
 pub struct LoadConfigTui {
     pub output: String,
     pub db_path: String,
@@ -191,7 +171,6 @@ impl Default for LoadConfigTui {
     }
 }
 
-/// Form state for the MergeCsvs operation's configuration fields.
 pub struct MergeConfig {
     pub output: String,
 }
@@ -204,7 +183,6 @@ impl Default for MergeConfig {
     }
 }
 
-/// Root application state shared across all TUI screens and operations.
 pub struct App {
     pub screen: Screen,
     pub operation: Operation,
@@ -226,7 +204,6 @@ pub struct App {
     /// How many lines above the newest the log view ends; 0 follows new lines.
     pub log_offset_from_bottom: usize,
     pub phase: String,
-    /// Set by the extract worker when it finishes.
     pub extract_report: Arc<Mutex<Option<ExtractReport>>>,
 
     // Done state
@@ -236,7 +213,6 @@ pub struct App {
 }
 
 impl App {
-    /// Creates a new `App` with default configuration and the given shared log buffer.
     pub fn new(logs: Arc<Mutex<VecDeque<String>>>) -> Self {
         Self {
             screen: Screen::Config,
@@ -265,7 +241,6 @@ impl App {
         }
     }
 
-    /// Returns the number of navigable fields for the current operation.
     pub fn field_count(&self) -> usize {
         match self.operation {
             Operation::Extract => EXTRACT_FIELDS.len(),
@@ -275,7 +250,6 @@ impl App {
         }
     }
 
-    /// Returns `true` if the currently selected field is a boolean checkbox.
     pub fn current_field_is_checkbox(&self) -> bool {
         match self.operation {
             Operation::Extract => matches!(
@@ -291,7 +265,6 @@ impl App {
         }
     }
 
-    /// Toggles the boolean value of the currently selected checkbox field.
     pub fn toggle_checkbox(&mut self) {
         match self.operation {
             Operation::Extract => match EXTRACT_FIELDS[self.field_index] {
@@ -313,7 +286,7 @@ impl App {
         }
     }
 
-    /// Returns a mutable reference to the currently selected text field, or `None` for checkboxes.
+    /// `None` for a checkbox.
     pub fn current_text_field(&mut self) -> Option<&mut String> {
         match self.operation {
             Operation::Extract => match EXTRACT_FIELDS[self.field_index] {
@@ -343,7 +316,6 @@ impl App {
         }
     }
 
-    /// Validates all fields for the current operation before starting it.
     pub fn validate(&self) -> Result<(), String> {
         match self.operation {
             Operation::Extract => {

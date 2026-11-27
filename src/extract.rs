@@ -1,14 +1,7 @@
-//! Extraction pass: reads every article and writes nodes, edges, categories,
-//! images and external links as CSV, and article content as JSON blobs.
+//! Extraction pass: articles to CSV rows and JSON blobs.
 //!
-//! The dump is read in chunks of pages, in dump order. Each chunk is processed
-//! in parallel with rayon. Then every writer is flushed and a checkpoint is
-//! saved, so a checkpoint only describes output that is completely on disk.
-//! Reading the next chunk overlaps with processing the current one.
-//!
-//! CSV rows are distributed across `csv_shards` files by `page_id % csv_shards`.
-//! Category, image and external link nodes are deduplicated across the whole
-//! run with `DashSet`s; relationship rows are written once per page.
+//! Pages are processed in parallel one chunk at a time; a checkpoint is saved
+//! after each chunk is flushed, so it only describes output fully on disk.
 
 use crate::cache;
 use crate::checkpoint::{self, Checkpoint, CheckpointManager, ResumePoint, RunIdentity};
@@ -39,18 +32,15 @@ use tracing::{debug, info, warn};
 
 type CsvRowWriter = csv::Writer<Box<dyn Write + Send>>;
 
-/// How the CSV files of a run are opened.
 #[derive(Clone, Copy, PartialEq)]
 enum OpenMode {
-    /// Write nothing (`--dry-run`).
     DryRun,
-    /// Create the files and write their headers.
     Fresh,
     /// Append to files already cut back to the checkpoint.
     Resume,
 }
 
-/// The files of one CSV type, one per shard, chosen by `page_id % csv_shards`.
+/// One file per shard, chosen by `page_id % csv_shards`.
 struct ShardedCsvWriter {
     file_names: Vec<String>,
     writers: Vec<Mutex<CsvRowWriter>>,
@@ -69,7 +59,6 @@ impl ShardedCsvWriter {
         })
     }
 
-    /// The writer for a page's shard.
     fn shard_for(&self, page_id: u32) -> Result<MutexGuard<'_, CsvRowWriter>> {
         let idx = (page_id as usize) % self.writers.len();
         self.writers[idx]
@@ -122,7 +111,6 @@ fn open_csv(
     Ok(writer)
 }
 
-/// Every CSV output of the extraction pass.
 struct CsvOutputs {
     nodes: ShardedCsvWriter,
     edges: ShardedCsvWriter,
@@ -162,13 +150,12 @@ impl CsvOutputs {
         ]
     }
 
-    /// Flushes every file. Any write error, including one held back by a
-    /// buffer since an earlier row, surfaces here.
+    /// A write error held back by a buffer surfaces here.
     fn flush(&self) -> Result<()> {
         self.all().iter().try_for_each(|w| w.flush())
     }
 
-    /// Every file's name and current length. Call right after `flush`.
+    /// Call right after `flush`.
     fn lengths(&self, output_dir: &str) -> Result<Vec<(String, u64)>> {
         self.all()
             .iter()
@@ -184,8 +171,7 @@ impl CsvOutputs {
     }
 }
 
-/// Cuts every CSV back to its length at the checkpoint, discarding rows that
-/// were written after it (including a half-written last row).
+/// Drops rows written after the checkpoint, including a half-written one.
 fn truncate_to_checkpoint(output_dir: &str, csv_lengths: &[(String, u64)]) -> Result<()> {
     for (name, len) in csv_lengths {
         let path = Path::new(output_dir).join(name);
@@ -205,8 +191,7 @@ fn truncate_to_checkpoint(output_dir: &str, csv_lengths: &[(String, u64)]) -> Re
     Ok(())
 }
 
-/// The names already written to a node CSV, so a resumed run does not write
-/// a category, image or external link node a second time.
+/// Names already in a node CSV, so a resumed run does not repeat them.
 fn seen_names_in(output_dir: &str, csv_type: CsvType, csv_shards: u32) -> Result<DashSet<String>> {
     let seen = DashSet::new();
     for name in csv_type.file_names(csv_shards) {
@@ -225,8 +210,8 @@ fn seen_names_in(output_dir: &str, csv_type: CsvType, csv_shards: u32) -> Result
 
 // -- Per-page extraction -----------------------------------------------------
 
-/// Extracts edges from article text: a link inside the "See also" section is
-/// SeeAlso, any other link LinksTo. Returns (deduplicated edges, invalid link count).
+/// Links in the "See also" section are SeeAlso, the rest LinksTo.
+/// Returns (deduplicated edges, unresolved link count).
 fn process_article_edges(
     text: &str,
     index: &WikiIndex,
@@ -256,8 +241,7 @@ fn process_article_edges(
     (local_edges, invalid_count)
 }
 
-/// Writes an article's JSON blob to its shard directory, flushing so that a
-/// write error is returned rather than lost when the writer is dropped.
+/// Flushes explicitly so a write error is not lost on drop.
 fn write_article_blob(output_dir: &str, shard_count: u32, blob: &ArticleBlob) -> Result<()> {
     let shard = blob.id % shard_count;
     let blob_path = format!("{}/blobs/{:03}/{}.json", output_dir, shard, blob.id);
@@ -272,8 +256,14 @@ fn write_article_blob(output_dir: &str, shard_count: u32, blob: &ArticleBlob) ->
     Ok(())
 }
 
-/// One kind of deduplicated entity: its node file, its relationship file, and
-/// the names written so far.
+/// Everything one article adds to the CSVs, worked out without touching any file.
+/// Names are deduped within the article; whether its a new name to the whole run is
+/// up to the writer
+struct ArticleRows {
+
+}
+
+/// A deduplicated entity kind: category, image or external link.
 struct EntityOutput<'a> {
     nodes: &'a ShardedCsvWriter,
     relationships: &'a ShardedCsvWriter,
@@ -283,8 +273,7 @@ struct EntityOutput<'a> {
 }
 
 impl EntityOutput<'_> {
-    /// Writes a node row for each name not seen before in the run and a
-    /// relationship row for every name. Returns how many names were new.
+    /// Node rows for new names, relationship rows for all. Returns the new count.
     fn write(&self, page_id: u32, id_str: &str, names: &[Cow<'_, str>]) -> Result<u64> {
         // Only the thread whose insert succeeds writes the node row.
         let new_names: Vec<&str> = names
@@ -309,7 +298,6 @@ impl EntityOutput<'_> {
     }
 }
 
-/// Everything a worker needs to turn one page into output rows.
 struct Extractor<'a> {
     index: &'a WikiIndex,
     output_dir: &'a str,
@@ -353,8 +341,7 @@ impl Extractor<'_> {
         }
     }
 
-    /// Writes every row and the blob for one page. Pages other than articles
-    /// produce nothing.
+    /// Non-articles produce nothing.
     fn process_page(&self, page: WikiPage) -> Result<()> {
         if page.page_type != PageType::Article {
             return Ok(());
@@ -372,7 +359,6 @@ impl Extractor<'_> {
             return Ok(());
         };
 
-        // -- Edges --
         let (edges, invalid_count) =
             process_article_edges(text, self.index, content::see_also_section_range(text));
         let see_also_count = edges
@@ -390,7 +376,6 @@ impl Extractor<'_> {
             }
         }
 
-        // -- Categories, images, external links --
         let categories = content::extract_categories(text);
         let new_categories = self.categories().write(page.id, id_str, &categories)?;
         self.stats.add_categories(new_categories);
@@ -404,7 +389,6 @@ impl Extractor<'_> {
         self.stats
             .add_external_links(self.external_links().write(page.id, id_str, &links)?);
 
-        // -- Infoboxes and blob --
         let infoboxes = infobox::extract_infoboxes(text);
         self.stats.add_infoboxes(infoboxes.len() as u64);
 
@@ -425,7 +409,6 @@ impl Extractor<'_> {
         Ok(())
     }
 
-    /// Processes one chunk of pages in parallel. Any write error stops the run.
     fn process_chunk(&self, pages: Vec<WikiPage>) -> Result<()> {
         pages
             .into_par_iter()
@@ -435,13 +418,14 @@ impl Extractor<'_> {
 
 // -- Reading the dump in chunks ----------------------------------------------
 
-/// The dump as a sequence of page chunks, in dump order.
-// One PageSource exists per run, so the size difference between variants costs nothing.
+/// The dump as page chunks, in dump order.
+// Only one exists per run, so the variant size gap costs nothing.
 #[allow(clippy::large_enum_variant)]
 enum PageSource<'a> {
-    /// A standard dump, decompressed and parsed front to back.
-    Sequential { reader: WikiReader, pages_read: u64 },
-    /// A multistream dump, parsed several streams at a time in parallel.
+    Sequential {
+        reader: WikiReader,
+        pages_read: u64,
+    },
     Multistream {
         dump_path: &'a str,
         ranges: &'a [StreamRange],
@@ -450,7 +434,6 @@ enum PageSource<'a> {
 }
 
 impl<'a> PageSource<'a> {
-    /// Opens the dump, positioned just after `resume` if given.
     fn open(
         dump_path: &'a str,
         ranges: Option<&'a [StreamRange]>,
@@ -497,7 +480,7 @@ impl<'a> PageSource<'a> {
         }
     }
 
-    /// The next chunk of about `chunk_pages` pages, or `None` at the end.
+    /// About `chunk_pages` pages, or `None` at the end.
     fn next_chunk(&mut self, chunk_pages: usize) -> Result<Option<Vec<WikiPage>>> {
         match self {
             Self::Sequential { reader, pages_read } => {
@@ -523,7 +506,7 @@ impl<'a> PageSource<'a> {
         }
     }
 
-    /// The resume point just after the last chunk returned.
+    /// Just after the last chunk returned.
     fn position(&self) -> ResumePoint {
         match self {
             Self::Sequential { pages_read, .. } => ResumePoint::AfterPages(*pages_read),
@@ -531,7 +514,6 @@ impl<'a> PageSource<'a> {
         }
     }
 
-    /// Reports whether the dump was read cleanly (see `WikiReader::finish`).
     fn finish(self) -> Result<()> {
         match self {
             Self::Sequential { reader, .. } => reader.finish(),
@@ -540,8 +522,7 @@ impl<'a> PageSource<'a> {
     }
 }
 
-/// Cuts a chunk down so the run reads at most `limit` pages in total.
-/// Returns `true` if the limit has now been reached.
+/// Returns `true` once the limit is reached.
 fn apply_limit(pages: &mut Vec<WikiPage>, limit: Option<u64>, pages_read: u64) -> bool {
     let Some(limit) = limit else {
         return false;
@@ -557,7 +538,6 @@ fn apply_limit(pages: &mut Vec<WikiPage>, limit: Option<u64>, pages_read: u64) -
 
 // -- Running the pass --------------------------------------------------------
 
-/// Configuration for the Wikipedia extraction pass.
 #[derive(Debug, Clone)]
 pub struct ExtractionConfig<'a> {
     pub input_path: &'a str,
@@ -565,27 +545,21 @@ pub struct ExtractionConfig<'a> {
     pub index: &'a WikiIndex,
     pub shard_count: u32,
     pub csv_shards: u32,
-    /// Maximum pages to read from the start of the dump.
     pub limit: Option<u64>,
     pub dry_run: bool,
-    /// Pages per chunk; a checkpoint is saved after each chunk.
     pub chunk_pages: u32,
     pub resume_from: Option<&'a Checkpoint>,
     pub checkpoint_mgr: Option<&'a CheckpointManager>,
     pub multistream_ranges: Option<&'a [StreamRange]>,
 }
 
-/// How an extraction run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractionEnd {
-    /// The whole dump (or `--limit` pages) was processed.
     Completed,
-    /// The cancel flag was set. Output and checkpoint describe the last
-    /// finished chunk, so the run can be resumed.
+    /// Stopped after a finished chunk, so the run can be resumed.
     Cancelled,
 }
 
-/// Runs extraction with fresh stats and no cancel flag. Returns final statistics.
 pub fn run_extraction(config: &ExtractionConfig) -> Result<ExtractionStats> {
     let stats = Arc::new(ExtractionStats::new());
     let cancel = Arc::new(AtomicBool::new(false));
@@ -593,8 +567,7 @@ pub fn run_extraction(config: &ExtractionConfig) -> Result<ExtractionStats> {
     Ok(stats.snapshot())
 }
 
-/// Runs extraction, updating `stats` as it goes and stopping between chunks
-/// once `cancel` is set.
+/// Checks `cancel` between chunks.
 pub fn run_extraction_with_stats(
     config: &ExtractionConfig,
     stats: Arc<ExtractionStats>,
@@ -687,8 +660,7 @@ pub fn run_extraction_with_stats(
         };
         processed?;
         extractor.csv.flush()?;
-        // A chunk cut short by --limit ends the run. The source has already
-        // read past the dropped pages, so this chunk gets no checkpoint.
+        // The source read past pages --limit dropped, so no checkpoint here.
         if let Some(mgr) = config.checkpoint_mgr
             && !limit_reached
         {
@@ -723,8 +695,6 @@ pub fn run_extraction_with_stats(
     Ok(end)
 }
 
-/// Checks the output directory is writable and creates every blob shard
-/// directory once, rather than per article.
 fn prepare_output_dir(output_dir: &str, shard_count: u32) -> Result<()> {
     let output_path = Path::new(output_dir);
     fs::create_dir_all(output_path)
@@ -743,10 +713,7 @@ fn prepare_output_dir(output_dir: &str, shard_count: u32) -> Result<()> {
     Ok(())
 }
 
-/// Removes CSV files an earlier run left that this run will not overwrite:
-/// merged files when this run shards, shards of another count, and the
-/// earlier run's `analytics.csv`. Without this, a later merge or analytics
-/// run could read an old `nodes.csv` next to new shards.
+/// Otherwise a later merge could read an old `nodes.csv` next to new shards.
 fn remove_stale_csvs(output_dir: &str, csv_shards: u32) -> Result<()> {
     let analytics = Path::new(output_dir).join(crate::analytics::ANALYTICS_FILE);
     let stale = crate::csv_util::stale_csv_files(output_dir, csv_shards)?
@@ -776,8 +743,7 @@ fn progress_bar(hidden: bool) -> ProgressBar {
 
 // -- The whole `extract` command ----------------------------------------------
 
-/// Everything the `extract` command needs, as given on the command line or in
-/// the TUI. Shared by both so they cannot drift apart.
+/// Shared by the CLI and the TUI so they cannot drift apart.
 #[derive(Debug, Clone)]
 pub struct ExtractJob {
     pub input: String,
@@ -790,11 +756,10 @@ pub struct ExtractJob {
     pub no_cache: bool,
     pub clean: bool,
     pub checkpoint_interval: u32,
-    /// Multistream index path; detected from the dump's name when `None`.
+    /// Detected from the dump's name when `None`.
     pub multistream_index: Option<String>,
 }
 
-/// What an `extract` command did.
 #[derive(Debug, Clone, Copy)]
 pub struct ExtractReport {
     pub end: ExtractionEnd,
@@ -802,9 +767,7 @@ pub struct ExtractReport {
     pub extraction_secs: f64,
 }
 
-/// Runs the `extract` command: optional clean, multistream detection, index
-/// (from cache when valid), checkpoint lookup, and the extraction pass. The
-/// checkpoint is cleared only when the run completes.
+/// The checkpoint is cleared only when the run completes.
 pub fn run_extract_job(
     job: &ExtractJob,
     stats: Arc<ExtractionStats>,
@@ -895,7 +858,6 @@ pub fn run_extract_job(
     })
 }
 
-/// Loads the index from cache when valid, otherwise builds and caches it.
 fn load_or_build_index(job: &ExtractJob, ranges: Option<&[StreamRange]>) -> Result<WikiIndex> {
     let cache_path = cache::cache_path(&job.output);
     if job.no_cache {

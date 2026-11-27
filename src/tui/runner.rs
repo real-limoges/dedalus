@@ -1,9 +1,4 @@
-//! Background worker threads for TUI operations.
-//!
-//! Each operation (extract, merge, analytics, load) runs on its own thread
-//! through `spawn_worker`, which marks the worker done and records any error
-//! for the Done screen. In a debug build that holds after a panic too; release
-//! builds set `panic = 'abort'`, so a panic ends the process.
+//! One worker thread per TUI operation.
 
 use crate::extract::{ExtractJob, ExtractReport, run_extract_job};
 use crate::stats::ExtractionStats;
@@ -15,9 +10,8 @@ use std::time::Instant;
 
 use super::app::{App, ExtractConfig, Operation};
 
-/// Runs `work` on a new thread. When it ends, by returning or by panicking,
-/// any error is stored in `error` and `done` is set, so the UI never waits on
-/// a worker that died.
+/// Sets `done` even after a panic, so the UI never waits on a dead worker.
+/// (Release builds abort on panic, so this matters in debug builds.)
 fn spawn_worker(
     done: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
@@ -36,7 +30,6 @@ fn spawn_worker(
     });
 }
 
-/// Turns the extract form into the job the CLI would run.
 fn extract_job(config: &ExtractConfig) -> Result<ExtractJob> {
     let limit = if config.limit.is_empty() {
         None
@@ -58,7 +51,6 @@ fn extract_job(config: &ExtractConfig) -> Result<ExtractJob> {
     })
 }
 
-/// Resets progress state and spawns the worker for the current operation.
 pub fn start_operation(app: &mut App) {
     app.cancel.store(false, Ordering::Release);
     app.worker_done.store(false, Ordering::Release);
@@ -131,7 +123,6 @@ pub fn start_operation(app: &mut App) {
     }
 }
 
-/// Copies a finished extraction's timings into the app.
 pub fn take_extract_report(app: &mut App) -> Option<ExtractReport> {
     let report = app.extract_report.lock().ok().and_then(|slot| *slot)?;
     app.indexing_secs = report.indexing_secs;

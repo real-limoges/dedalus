@@ -1,16 +1,11 @@
-//! Crash-safe file replacement.
-//!
-//! The file is written to a `.tmp` sibling, flushed, synced to disk, and only
-//! then renamed over the target. A crash or a full disk at any point leaves
-//! either the old file or the complete new one under the final name. Every
-//! write error is returned, including one a `BufWriter` would drop silently.
+//! Crash-safe file replacement: write `.tmp`, flush, sync, then rename.
+//! A crash leaves either the old file or the complete new one.
 
 use anyhow::{Context, Result};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-/// Replaces `path` with whatever `write` produces.
 pub fn write_atomically(
     path: &Path,
     write: impl FnOnce(&mut BufWriter<File>) -> Result<()>,

@@ -1,10 +1,6 @@
-//! `dedalus download`: fetch one dated multistream dump and its index, verified
-//! against Wikimedia's SHA-1 list.
-//!
-//! The files come from the dated directory (`enwiki/20261101/`), never from
-//! `latest/`, so a resume cannot stitch two dumps together when `latest/` moves.
-//! Each file downloads into `<name>.part` and is renamed only once its SHA-1
-//! matches; a mismatched part is removed so a rerun starts over.
+//! `dedalus download`: one dated multistream dump and its index, SHA-1 verified.
+//! Files come from the dated directory, never `latest/`, so a resume cannot
+//! stitch two dumps together; a `.part` is renamed only once its SHA-1 matches.
 
 use anyhow::{Context, Result, bail, ensure};
 use indicatif::{ProgressBar, ProgressStyle};

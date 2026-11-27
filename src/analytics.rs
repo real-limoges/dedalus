@@ -1,10 +1,5 @@
-//! Graph analytics: PageRank, label-propagation communities, and degree.
-//!
-//! Reads the merged `nodes.csv` and `edges.csv`, builds a CSR (Compressed
-//! Sparse Row) graph over the `LINKS_TO` edges, and writes one row per article
-//! to `analytics.csv`. `SEE_ALSO` edges are left out: they repeat links an
-//! editor chose to list, and counting them would weight those links twice.
-//! PageRank and label propagation run in parallel with rayon.
+//! PageRank, label-propagation communities and degree over the `LINKS_TO` edges.
+//! `SEE_ALSO` edges are left out, since they repeat links and would weight them twice.
 
 use crate::atomic_file::write_atomically;
 use crate::config;
@@ -16,16 +11,12 @@ use std::path::Path;
 use std::time::Instant;
 use tracing::{info, warn};
 
-/// The file analytics writes, next to the merged CSVs.
 pub const ANALYTICS_FILE: &str = "analytics.csv";
 
-/// The header of `analytics.csv`, in the same typed-column style as the
-/// extraction CSVs. `community` is the page id of one article in the
-/// community, so it names the community stably across runs.
+/// `community` is the page id of one member, so it is stable across runs.
 pub const ANALYTICS_HEADER: [&str; 4] =
     ["id:ID", "pagerank:double", "community:long", "degree:int"];
 
-/// Configuration for the analytics step.
 #[derive(Debug, Clone)]
 pub struct AnalyticsConfig {
     pub output_dir: String,
@@ -47,14 +38,12 @@ impl Default for AnalyticsConfig {
     }
 }
 
-/// Statistics returned after analytics computation.
 #[derive(Debug, Default)]
 pub struct AnalyticsStats {
     pub node_count: usize,
     pub edge_count: usize,
     /// `LINKS_TO` rows whose source or target is not in `nodes.csv`.
     pub skipped_edges: u64,
-    /// Rows of `nodes.csv` that repeat an id already seen.
     pub duplicate_nodes: u64,
     pub pagerank_iterations_run: u32,
     /// Total rank that moved in the last PageRank iteration.
@@ -65,17 +54,12 @@ pub struct AnalyticsStats {
 
 /// Compressed Sparse Row graph, with both directions stored.
 struct CsrGraph {
-    /// Number of nodes (dense index 0..n).
     n: usize,
-    /// `row_ptr[i]..row_ptr[i + 1]` is the range of node i's outgoing edges.
+    /// `row_ptr[i]..row_ptr[i + 1]` is node i's range in `col_idx`.
     row_ptr: Vec<usize>,
-    /// Targets of outgoing edges, indexed by `row_ptr` ranges.
     col_idx: Vec<u32>,
-    /// `in_row_ptr[i]..in_row_ptr[i + 1]` is the range of node i's incoming edges.
     in_row_ptr: Vec<usize>,
-    /// Sources of incoming edges, indexed by `in_row_ptr` ranges.
     in_col_idx: Vec<u32>,
-    /// Wikipedia page id of each dense index.
     dense_to_wiki: Vec<u32>,
 }
 
@@ -89,14 +73,12 @@ impl CsrGraph {
     }
 }
 
-/// A built graph and what was dropped while building it.
 struct GraphBuild {
     graph: CsrGraph,
     duplicate_nodes: u64,
     skipped_edges: u64,
 }
 
-/// Computes PageRank, communities and degree, and writes `analytics.csv`.
 pub fn run_analytics(config: &AnalyticsConfig) -> Result<AnalyticsStats> {
     let start = Instant::now();
     let output_dir = &config.output_dir;
@@ -158,11 +140,7 @@ pub fn run_analytics(config: &AnalyticsConfig) -> Result<AnalyticsStats> {
 
 // -- Building the graph -------------------------------------------------------
 
-/// Builds the CSR graph from `nodes.csv` and the `LINKS_TO` rows of `edges.csv`.
-///
-/// Edges are read twice: once to count each node's degree, and once to fill
-/// the arrays at offsets taken from those counts. That costs a second read
-/// but never holds a per-node `Vec` for every node at once.
+/// Reads edges twice (count, then fill) so no per-node `Vec` is ever held.
 fn build_graph(output_dir: &str) -> Result<GraphBuild> {
     let nodes_path = Path::new(output_dir).join(CsvType::Nodes.merged_file_name());
     let edges_path = Path::new(output_dir).join(CsvType::Edges.merged_file_name());
@@ -212,11 +190,7 @@ fn build_graph(output_dir: &str) -> Result<GraphBuild> {
 }
 
 /// Wiki page id to dense node index, as a `Vec` indexed by wiki id.
-///
-/// Page ids are dense enough (about 80M at most for 7M articles) that an
-/// array lookup beats hashing on the hundreds of millions of lookups the
-/// graph build makes. Only `insert` and `get` touch the array, so the marker
-/// for "no node" never leaves this type.
+/// Page ids are dense enough (about 80M for 7M articles) that this beats hashing.
 struct DenseIds {
     dense_by_wiki: Vec<u32>,
 }
@@ -230,8 +204,7 @@ impl DenseIds {
         }
     }
 
-    /// Records `wiki_id` as node `dense`. Returns `false`, changing nothing,
-    /// if `wiki_id` already has a node.
+    /// Returns `false`, changing nothing, if `wiki_id` already has a node.
     fn insert(&mut self, wiki_id: u32, dense: u32) -> bool {
         let slot = wiki_id as usize;
         if slot >= self.dense_by_wiki.len() {
@@ -252,7 +225,6 @@ impl DenseIds {
     }
 }
 
-/// A CSV reader with a large buffer, for files read front to back once.
 fn open_csv(path: &Path) -> Result<csv::Reader<std::fs::File>> {
     csv::ReaderBuilder::new()
         .buffer_capacity(config::MERGE_BUF_SIZE)
@@ -260,8 +232,7 @@ fn open_csv(path: &Path) -> Result<csv::Reader<std::fs::File>> {
         .with_context(|| format!("Failed to open {}", path.display()))
 }
 
-/// Reads the ids of `nodes.csv` in file order. Returns the dense-to-wiki
-/// list, the wiki-to-dense map, and how many repeated ids were skipped.
+/// Returns the dense-to-wiki list, the wiki-to-dense map, and the count of repeated ids.
 fn read_node_ids(path: &Path) -> Result<(Vec<u32>, DenseIds, u64)> {
     let mut reader = open_csv(path)?;
     let mut record = csv::ByteRecord::new();
@@ -286,8 +257,7 @@ fn read_node_ids(path: &Path) -> Result<(Vec<u32>, DenseIds, u64)> {
     Ok((dense_to_wiki, id_map, duplicates))
 }
 
-/// Calls `visit(src, dst)` with dense indices for every `LINKS_TO` row whose
-/// endpoints are both known. Returns how many `LINKS_TO` rows were skipped.
+/// Returns how many `LINKS_TO` rows were skipped for an unknown endpoint.
 fn for_each_link(path: &Path, id_map: &DenseIds, mut visit: impl FnMut(u32, u32)) -> Result<u64> {
     let links_to = EdgeType::LinksTo.as_str().as_bytes();
     let mut reader = open_csv(path)?;
@@ -321,7 +291,7 @@ fn parse_id(record: &csv::ByteRecord, column: usize, what: &str) -> Result<u32> 
         .with_context(|| format!("Invalid {what} {:?}", String::from_utf8_lossy(field)))
 }
 
-/// `[0, d0, d0 + d1, ...]`: the CSR row pointers for the given degrees.
+/// `[0, d0, d0 + d1, ...]`
 fn prefix_sums(degrees: &[u32]) -> Vec<usize> {
     std::iter::once(0)
         .chain(degrees.iter().scan(0usize, |total, &d| {
@@ -339,11 +309,7 @@ struct PageRank {
     residual: f64,
 }
 
-/// Computes PageRank by power iteration, in parallel with rayon.
-///
-/// A node with no outgoing links (a dangling node) would otherwise leak its
-/// rank out of the graph every iteration; its rank is instead spread evenly
-/// over all nodes, so the ranks always sum to 1.
+/// A dangling node's rank is spread evenly over all nodes, so the ranks always sum to 1.
 fn compute_pagerank(graph: &CsrGraph, damping: f64, max_iterations: u32, epsilon: f64) -> PageRank {
     let n = graph.n;
     if n == 0 {
@@ -357,10 +323,7 @@ fn compute_pagerank(graph: &CsrGraph, damping: f64, max_iterations: u32, epsilon
     let out_degree: Vec<usize> = (0..n).map(|i| graph.out_neighbors(i).len()).collect();
     let mut rank = vec![1.0 / n as f64; n];
     let mut new_rank = vec![0.0f64; n];
-    // What each node sends along each of its links this iteration. Computing
-    // it once per node gives the same ranks as computing it per link, since
-    // the arithmetic and its order are the same. A dangling node has no links
-    // to send along; its rank goes through `dangling_mass` instead.
+    // What each node sends along each link; a dangling node's goes through `dangling_mass`.
     let mut contrib = vec![0.0f64; n];
     let mut iterations = 0u32;
     let mut residual = f64::INFINITY;
@@ -407,16 +370,9 @@ fn compute_pagerank(graph: &CsrGraph, damping: f64, max_iterations: u32, epsilon
 
 // -- Communities and degree ---------------------------------------------------
 
-/// Finds communities by label propagation, in parallel with rayon.
-///
-/// Every node starts with its own label. Each pass computes every node's new
-/// label from the previous pass's labels. The new label is the most common one
-/// among its neighbors in both directions, plus one vote for its own current
-/// label. Ties go to the smallest label, so the result does not depend on
-/// thread timing or hash map order. The self vote stops two linked nodes from
-/// swapping labels forever, as a plain synchronous update would. Passes run
-/// until no label changes or `max_iterations` is reached, and each pass logs
-/// how many labels changed.
+/// Synchronous: each pass reads only the previous pass's labels.
+/// The self vote stops two linked nodes from swapping labels forever.
+/// Ties go to the smallest label, so the result does not depend on thread timing.
 fn compute_label_propagation(graph: &CsrGraph, max_iterations: u32) -> Vec<u32> {
     let mut labels: Vec<u32> = (0..graph.n as u32).collect();
     let mut next: Vec<u32> = vec![0; graph.n];
@@ -442,13 +398,8 @@ fn compute_label_propagation(graph: &CsrGraph, max_iterations: u32) -> Vec<u32> 
     labels
 }
 
-/// The label node `i` adopts in the next pass: the most common among its
-/// neighbors' labels and its own, ties to the smallest. `votes` is scratch
-/// space reused across calls.
-///
-/// The votes are sorted and counted in runs, which is cheaper than a hash map
-/// per node. Runs are visited smallest label first, and only a strictly larger
-/// count replaces the best, so a tie keeps the smaller label.
+/// Sorted votes counted in runs, cheaper than a hash map per node.
+/// Only a strictly larger count replaces the best, so a tie keeps the smaller label.
 fn most_common_label(graph: &CsrGraph, labels: &[u32], i: usize, votes: &mut Vec<u32>) -> u32 {
     votes.clear();
     votes.push(labels[i]);
@@ -465,7 +416,6 @@ fn most_common_label(graph: &CsrGraph, labels: &[u32], i: usize, votes: &mut Vec
     best.0
 }
 
-/// Combined in + out degree of each node.
 fn compute_degrees(graph: &CsrGraph) -> Vec<u32> {
     (0..graph.n)
         .map(|i| (graph.out_neighbors(i).len() + graph.in_neighbors(i).len()) as u32)
@@ -474,7 +424,6 @@ fn compute_degrees(graph: &CsrGraph) -> Vec<u32> {
 
 // -- Output -------------------------------------------------------------------
 
-/// Writes one row per article to `analytics.csv`, replacing it atomically.
 fn write_analytics(
     output_dir: &str,
     graph: &CsrGraph,
@@ -643,8 +592,7 @@ mod tests {
         assert_ne!(labels[0], labels[3]);
     }
 
-    /// A hash-map vote count: the reference that `most_common_label` must
-    /// agree with.
+    /// The hash-map reference that `most_common_label` must agree with.
     fn reference_label(graph: &CsrGraph, labels: &[u32], i: usize) -> u32 {
         let mut counts: FxHashMap<u32, u32> = FxHashMap::default();
         counts.insert(labels[i], 1);

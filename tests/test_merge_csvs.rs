@@ -1,30 +1,6 @@
-//! Tests for CSV shard merging and deduplication.
-//!
-//! `merge::merge_csv_shards()` and `merge::merge_detected_shards()` combine numbered
-//! CSV files (`nodes_000.csv`, `nodes_001.csv`, ...) into the single files that
-//! `dedalus load` and `dedalus analytics` read.
-//!
-//! # Merge Strategy
-//!
-//! The merge handles all 8 CSV types. Three of them are deduplicated on their ID field:
-//! - `categories.csv` by category name
-//! - `image_nodes.csv` by filename
-//! - `external_link_nodes.csv` by URL
-//!
-//! The rest (nodes, edges, article relationships) are concatenated. Rows are sharded
-//! by `page_id`, so those files have no duplicates across shards.
-//!
-//! # Test Fixtures
-//!
-//! `create_test_shard()` writes shards with the same typed-column headers that
-//! extraction writes. The fixtures repeat some entities across shards on purpose,
-//! so the tests can count them after the merge.
-//!
-//! # Typical Workflow
-//!
-//! 1. Extract with `--csv-shards 8` to get 8 shard files per CSV type (1.62x faster).
-//! 2. Run `dedalus merge-csvs` to produce single files (under 5 minutes of overhead).
-//! 3. Run `dedalus load`, which reads only the merged files.
+//! CSV shard merging. Category, image and external link nodes are deduplicated
+//! across shards; everything else is sharded by `page_id` and concatenated.
+//! The fixtures repeat some entities across shards on purpose.
 
 use anyhow::Result;
 use dedalus::merge;
@@ -33,8 +9,6 @@ use std::io::Write;
 use std::path::Path;
 use tempfile::TempDir;
 
-/// Writes a numbered CSV shard (`nodes_003.csv`, say) with the given header and rows,
-/// in the layout that extraction with `--csv-shards N` produces.
 fn create_test_shard(
     dir: &Path,
     base_name: &str,
@@ -57,7 +31,6 @@ fn test_merge_csvs_with_category_deduplication() -> Result<()> {
     let output_dir = temp_dir.path().to_str().unwrap();
 
     // All 8 CSV types, 2 shards each.
-    // Nodes: no duplicates.
     create_test_shard(
         temp_dir.path(),
         "nodes",
@@ -73,7 +46,6 @@ fn test_merge_csvs_with_category_deduplication() -> Result<()> {
         &["3,Article_Three,Article", "4,Article_Four,Article"],
     )?;
 
-    // Edges: no duplicates.
     create_test_shard(
         temp_dir.path(),
         "edges",
@@ -109,7 +81,6 @@ fn test_merge_csvs_with_category_deduplication() -> Result<()> {
         ],
     )?;
 
-    // Article categories
     create_test_shard(
         temp_dir.path(),
         "article_categories",
@@ -141,7 +112,6 @@ fn test_merge_csvs_with_category_deduplication() -> Result<()> {
         &["image1.jpg,image1.jpg,Image", "image3.gif,image3.gif,Image"],
     )?;
 
-    // Article images
     create_test_shard(
         temp_dir.path(),
         "article_images",
@@ -177,7 +147,6 @@ fn test_merge_csvs_with_category_deduplication() -> Result<()> {
         ],
     )?;
 
-    // Article external links
     create_test_shard(
         temp_dir.path(),
         "article_external_links",
@@ -207,17 +176,14 @@ fn test_merge_csvs_with_category_deduplication() -> Result<()> {
     assert!(temp_dir.path().join("external_link_nodes.csv").exists());
     assert!(temp_dir.path().join("article_external_links.csv").exists());
 
-    // Nodes are concatenated: 4 rows plus the header.
     let nodes_content = fs::read_to_string(temp_dir.path().join("nodes.csv"))?;
     assert_eq!(nodes_content.lines().count(), 5);
     assert!(nodes_content.contains("Article_One"));
     assert!(nodes_content.contains("Article_Four"));
 
-    // Edges too: 4 rows plus the header.
     let edges_content = fs::read_to_string(temp_dir.path().join("edges.csv"))?;
     assert_eq!(edges_content.lines().count(), 5);
 
-    // Categories collapse to 4: Science, Math, History and Biology.
     let categories_content = fs::read_to_string(temp_dir.path().join("categories.csv"))?;
     let category_lines: Vec<&str> = categories_content.lines().collect();
 
@@ -227,7 +193,6 @@ fn test_merge_csvs_with_category_deduplication() -> Result<()> {
         "Expected 5 lines (1 header + 4 unique categories)"
     );
 
-    // The shared category survives exactly once.
     let science_count = category_lines
         .iter()
         .skip(1) // The header
@@ -255,12 +220,10 @@ fn test_merge_csvs_with_category_deduplication() -> Result<()> {
         "Biology category should be present"
     );
 
-    // Article categories are concatenated: 4 rows plus the header.
     let article_categories_content =
         fs::read_to_string(temp_dir.path().join("article_categories.csv"))?;
     assert_eq!(article_categories_content.lines().count(), 5);
 
-    // Images collapse to 3: image1.jpg, image2.png and image3.gif.
     let image_nodes_content = fs::read_to_string(temp_dir.path().join("image_nodes.csv"))?;
     let image_lines: Vec<&str> = image_nodes_content.lines().collect();
     assert_eq!(
@@ -279,11 +242,9 @@ fn test_merge_csvs_with_category_deduplication() -> Result<()> {
         "image1.jpg should appear exactly once after deduplication"
     );
 
-    // Article images are concatenated: 4 rows plus the header.
     let article_images_content = fs::read_to_string(temp_dir.path().join("article_images.csv"))?;
     assert_eq!(article_images_content.lines().count(), 5);
 
-    // External links collapse to 3.
     let extlink_nodes_content =
         fs::read_to_string(temp_dir.path().join("external_link_nodes.csv"))?;
     let extlink_lines: Vec<&str> = extlink_nodes_content.lines().collect();
@@ -303,7 +264,6 @@ fn test_merge_csvs_with_category_deduplication() -> Result<()> {
         "example.com should appear exactly once after deduplication"
     );
 
-    // Article external links are concatenated: 3 rows plus the header.
     let article_extlinks_content =
         fs::read_to_string(temp_dir.path().join("article_external_links.csv"))?;
     assert_eq!(article_extlinks_content.lines().count(), 4);
@@ -403,7 +363,6 @@ fn test_merge_csvs_handles_many_shards() -> Result<()> {
         "Common category should appear exactly once despite being in 8 shards"
     );
 
-    // The header, Common, and Cat0 through Cat7.
     assert_eq!(
         category_lines.len(),
         10,

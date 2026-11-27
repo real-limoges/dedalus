@@ -1,15 +1,8 @@
 //! Canonical page titles, following MediaWiki's title rules.
-//!
-//! Wikitext writes the same page many ways: `[[computer]]`, `[[Computer]]`,
-//! `[[ Computer ]]`, `[[Computer#History]]`. MediaWiki treats underscores as
-//! spaces, collapses runs of whitespace, ignores a leading colon and the
-//! section anchor, and uppercases the first character. `normalize_title`
-//! applies those rules so every title in the index, every link target and
-//! every category or image name is compared in one form.
+//! Index titles, link targets, and category and image names are all compared in this form.
 
 use std::borrow::Cow;
 
-/// Namespaces whose pages are not articles. Compared case-insensitively.
 const NON_ARTICLE_NAMESPACES: &[&str] = &[
     "Category",
     "File",
@@ -29,12 +22,9 @@ const NON_ARTICLE_NAMESPACES: &[&str] = &[
     "TimedText",
 ];
 
-/// Returns the canonical form of a title.
-///
 /// Drops a `#section` anchor and a leading `:`, turns `_` into a space,
-/// collapses whitespace runs to one space, trims, and uppercases the first
-/// character. Borrows when the title is already canonical, which is the
-/// common case for titles taken from the dump itself.
+/// collapses whitespace, trims, and uppercases the first character.
+/// Borrows when the title is already canonical, the common case for dump titles.
 #[must_use]
 pub fn normalize_title(raw: &str) -> Cow<'_, str> {
     let without_anchor = raw.split('#').next().unwrap_or(raw);
@@ -45,9 +35,7 @@ pub fn normalize_title(raw: &str) -> Cow<'_, str> {
     Cow::Owned(canonicalize(without_anchor))
 }
 
-/// The slow path of `normalize_title`, built in one `String`: words split at
-/// `_` and whitespace, joined by single spaces, one leading `:` dropped, and
-/// the first character uppercased.
+/// The slow path of `normalize_title`.
 fn canonicalize(title: &str) -> String {
     let mut out = String::with_capacity(title.len());
     let words = title
@@ -71,8 +59,7 @@ fn canonicalize(title: &str) -> String {
     out
 }
 
-/// `normalize_title` for an owned title, reusing its allocation when the
-/// title is already canonical (a borrowed result is always a prefix of it).
+/// Reuses the allocation when the title is already canonical (a borrowed result is a prefix of it).
 #[must_use]
 pub fn into_canonical(title: String) -> String {
     let canonical_len = match normalize_title(&title) {
@@ -84,8 +71,7 @@ pub fn into_canonical(title: String) -> String {
     title
 }
 
-/// True if a normalized title names a page outside the article namespace,
-/// such as `Category:Physics` or `file:Logo.png`.
+/// Case-insensitive: `file:Logo.png` counts.
 #[must_use]
 pub fn is_namespace_link(title: &str) -> bool {
     match title.split_once(':') {
@@ -103,10 +89,8 @@ pub fn is_namespace_link(title: &str) -> bool {
     }
 }
 
-/// True if `normalize_title` would leave this (anchor-free) title unchanged:
-/// it does not start with a lowercase letter, whitespace or `:`, and has no
-/// `_`, no whitespace other than single spaces, and no trailing space.
-/// One pass over the title, since nearly every title from the dump is canonical.
+/// True if `normalize_title` would leave this anchor-free title unchanged.
+/// One pass, since nearly every dump title is canonical.
 fn is_canonical(title: &str) -> bool {
     let mut chars = title.chars();
     let Some(first) = chars.next() else {
@@ -199,8 +183,7 @@ mod tests {
         assert!(!is_namespace_link("Mission: Impossible"));
     }
 
-    /// A simple, multi-allocation `normalize_title`. The single-pass version
-    /// must agree with it.
+    /// A simple, multi-allocation `normalize_title` that the single-pass one must match.
     fn reference_normalize(raw: &str) -> String {
         let without_anchor = raw.split('#').next().unwrap_or(raw);
         let starts_cleanly = match without_anchor.chars().next() {

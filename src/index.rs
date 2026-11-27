@@ -1,12 +1,6 @@
-//! In-memory title-to-ID index with redirect resolution.
-//!
-//! `WikiIndex` holds two `FxHashMap`s keyed by title in the canonical form
-//! from `title::normalize_title`: article titles to page ids, and redirect
-//! titles to the page id their chain ends at. Every redirect chain is followed
-//! once, up to `REDIRECT_MAX_DEPTH` hops, when the index is built, so a lookup
-//! is at most two hash probes. Redirects whose chain ends nowhere (a missing
-//! page, a loop, or too many hops) are dropped.
-//! Supports both sequential and multistream parallel index building.
+//! Title-to-id index keyed by `normalize_title` form.
+//! Redirect chains are resolved once at build time, so a lookup is at most two
+//! hash probes; chains that end nowhere are dropped.
 
 use crate::config::{PROGRESS_INTERVAL, REDIRECT_MAX_DEPTH};
 use crate::models::PageType;
@@ -20,7 +14,6 @@ use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, info};
 
-/// In-memory title-to-ID index with redirects already resolved to ids.
 pub struct WikiIndex {
     title_to_id: FxHashMap<String, u32>,
     redirect_to_id: FxHashMap<String, u32>,
@@ -35,8 +28,7 @@ impl std::fmt::Debug for WikiIndex {
     }
 }
 
-/// Follows `start` through `redirects` to an article: hop 0 is `start`
-/// itself, hops 1..=`REDIRECT_MAX_DEPTH` follow redirects.
+/// Hop 0 is `start` itself, so up to `REDIRECT_MAX_DEPTH` redirects are followed.
 fn follow_redirects(
     title_to_id: &FxHashMap<String, u32>,
     redirects: &FxHashMap<String, String>,
@@ -65,8 +57,7 @@ fn progress_spinner() -> ProgressBar {
 }
 
 impl WikiIndex {
-    /// Builds an index from canonical article titles and canonical redirect
-    /// pairs (title to target), resolving every redirect chain once.
+    /// Both maps must already be in canonical form.
     pub fn new(title_to_id: FxHashMap<String, u32>, redirects: FxHashMap<String, String>) -> Self {
         let resolved: Vec<(String, u32)> = redirects
             .par_iter()
@@ -85,8 +76,7 @@ impl WikiIndex {
         }
     }
 
-    /// An index from maps that were already resolved, as `maps` returns them
-    /// (read back from the index cache).
+    /// Takes maps as `maps` returns them, read back from the index cache.
     pub(crate) fn from_resolved(
         title_to_id: FxHashMap<String, u32>,
         redirect_to_id: FxHashMap<String, u32>,
@@ -97,7 +87,6 @@ impl WikiIndex {
         }
     }
 
-    /// Builds the index by streaming through the dump in skip-text mode.
     pub fn build(path: &str) -> Result<Self> {
         let mut title_to_id: FxHashMap<String, u32> = FxHashMap::with_capacity_and_hasher(
             crate::config::INDEX_INITIAL_ARTICLES,
@@ -137,7 +126,7 @@ impl WikiIndex {
         }
 
         pb.finish_and_clear();
-        // A truncated or corrupt dump must not produce (and cache) a partial index.
+        // A truncated dump must not produce (and cache) a partial index.
         reader.finish()?;
 
         let index = Self::new(title_to_id, redirects);
@@ -149,8 +138,6 @@ impl WikiIndex {
         Ok(index)
     }
 
-    /// Builds the index from a multistream dump. Each rayon worker decompresses
-    /// and parses its own streams.
     pub fn build_multistream(dump_path: &str, ranges: &[StreamRange]) -> Result<Self> {
         info!(
             streams = ranges.len(),
@@ -161,8 +148,7 @@ impl WikiIndex {
         let page_count = AtomicU64::new(0);
         let dump = crate::multistream::open_dump(dump_path)?;
 
-        // Each thread folds pages into its own vecs, and `try_reduce` merges
-        // them. Any unreadable stream fails the whole build.
+        // Any unreadable stream fails the whole build.
         let (articles_vec, redirects_vec) = ranges
             .par_iter()
             .try_fold(
@@ -211,27 +197,25 @@ impl WikiIndex {
         Ok(index)
     }
 
-    /// The article map and the resolved redirect map, for the index cache.
+    /// For the index cache.
     #[must_use]
     pub fn maps(&self) -> (&FxHashMap<String, u32>, &FxHashMap<String, u32>) {
         (&self.title_to_id, &self.redirect_to_id)
     }
 
-    /// Returns (article_count, resolved_redirect_count).
+    /// (articles, resolved redirects)
     #[must_use]
     pub fn stats(&self) -> (usize, usize) {
         (self.title_to_id.len(), self.redirect_to_id.len())
     }
 
-    /// Resolves a title, in any spelling MediaWiki accepts, to its page ID,
-    /// following up to `REDIRECT_MAX_DEPTH` redirect hops.
+    /// Accepts a title in any spelling MediaWiki accepts.
     #[must_use]
     pub fn resolve_id(&self, title: &str) -> Option<u32> {
         self.resolve_canonical(&normalize_title(title))
     }
 
-    /// `resolve_id` for a title already in `normalize_title` form, so a
-    /// caller that normalized it once does not pay for it twice.
+    /// For a title already in `normalize_title` form.
     #[must_use]
     pub(crate) fn resolve_canonical(&self, title: &str) -> Option<u32> {
         self.title_to_id

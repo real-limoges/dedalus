@@ -1,8 +1,4 @@
-//! CLI entry point for the Dedalus pipeline.
-//!
-//! Each operation is a `clap` subcommand: download, extract, merge-csvs,
-//! analytics, load, pipeline, stats and tui. `-v` sets the `tracing` log level, and `mimalloc`
-//! is the global allocator.
+//! CLI entry point: one `clap` subcommand per operation.
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
@@ -223,7 +219,6 @@ struct StatsArgs {
     output: String,
 }
 
-/// Clap value parser for counts that must be at least 1.
 fn at_least_one(s: &str) -> Result<u32, String> {
     match s.parse::<u32>() {
         Ok(n) if n >= 1 => Ok(n),
@@ -355,7 +350,6 @@ fn print_load_stats(stats: &LoadStats) {
 fn run_pipeline(args: PipelineArgs) -> Result<()> {
     let overall_start = Instant::now();
 
-    // Fail early when the dump file is missing.
     let input_path = Path::new(&args.input);
     if !input_path.exists() {
         bail!(
@@ -375,7 +369,6 @@ fn run_pipeline(args: PipelineArgs) -> Result<()> {
     // Extract and merge always run; analytics and load unless skipped.
     let step_count = 2 + u32::from(!args.no_analytics) + u32::from(!args.no_load);
 
-    // Step 1: Extract
     let mut step = 1;
     println!("==> Step {step}/{step_count}: Extracting Wikipedia dump...");
     println!("    Input:       {}", args.input);
@@ -402,7 +395,6 @@ fn run_pipeline(args: PipelineArgs) -> Result<()> {
     })
     .context("Extraction step failed")?;
 
-    // Step 2: Merge (conditional)
     step += 1;
     if args.csv_shards > 1 {
         println!();
@@ -422,7 +414,6 @@ fn run_pipeline(args: PipelineArgs) -> Result<()> {
         println!("==> Step {step}/{step_count}: Skipping merge (csv-shards=1)");
     }
 
-    // Step 3: Analytics
     if args.no_analytics {
         println!();
         println!("==> Skipping analytics (--no-analytics)");
@@ -441,8 +432,7 @@ fn run_pipeline(args: PipelineArgs) -> Result<()> {
         );
     }
 
-    // Step 4: Load into DuckDB. The database mirrors the CSVs this run just
-    // wrote, so it is always replaced.
+    // The database mirrors the CSVs this run just wrote, so it is always replaced.
     let load_config = LoadConfig {
         output_dir: args.output.clone(),
         db_path: args.db_path.clone(),
@@ -566,8 +556,7 @@ fn run_stats(args: StatsArgs) -> Result<()> {
     Ok(())
 }
 
-/// Total size of the files under `path`. Entries that cannot be read count
-/// as zero, and symlinks are not followed, so a link cycle cannot recurse.
+/// Unreadable entries count as zero; symlinks are not followed, so a cycle cannot recurse.
 fn dir_size(path: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(path) else {
         return 0;
@@ -597,7 +586,7 @@ fn format_size(bytes: u64) -> String {
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    // The TUI installs its own tracing subscriber, so it runs before the default one is set.
+    // The TUI installs its own tracing subscriber, so it runs before the default is set.
     if matches!(cli.command, Commands::Tui) {
         return match dedalus::tui::run_tui() {
             Ok(()) => ExitCode::SUCCESS,
