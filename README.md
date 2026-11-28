@@ -15,9 +15,6 @@ Wikipedia dump (.xml.bz2)
 [Extract]   ---> CSV files + JSON blobs
     |
     v
-[Merge]     ---> Deduplicated single CSVs
-    |
-    v
 [Analytics] ---> analytics.csv (PageRank, communities, degree)
     |
     v
@@ -30,7 +27,7 @@ Wikipedia dump (.xml.bz2)
 brew install duckdb            # the build links Homebrew's libduckdb
 cargo build --release
 
-# Run the full pipeline (extract -> merge -> analytics -> load)
+# Run the full pipeline (extract -> analytics -> load)
 dedalus pipeline -i enwiki-latest-pages-articles-multistream.xml.bz2 -o output/ -v
 
 # Try a small slice first
@@ -76,7 +73,7 @@ A dump that is still downloading fails that check and is refused, instead of bei
 
 ### `pipeline`: Full Workflow (Recommended)
 
-Runs extract, merge (when sharded), analytics and load in sequence.
+Runs extract, analytics and load in sequence.
 
 ```bash
 dedalus pipeline -i <dump.xml.bz2> -o <output-dir> [OPTIONS]
@@ -86,14 +83,12 @@ dedalus pipeline -i <dump.xml.bz2> -o <output-dir> [OPTIONS]
 |------|-------------|---------|
 | `-i, --input` | Path to the Wikipedia dump (`.xml.bz2`) | Required |
 | `-o, --output` | Output directory | Required |
-| `--csv-shards <N>` | CSV shards written in parallel during extraction | `8` |
 | `--shard-count <N>` | Directories the JSON blobs are spread across | `1000` |
 | `--limit <N>` | Stop after this many pages (for testing) | None |
 | `--checkpoint-interval <N>` | Pages per extraction chunk; a checkpoint is saved after each | `10000` |
 | `--resume` | Resume extraction from the last checkpoint | Off |
 | `--no-cache` | Rebuild the title index instead of loading `index.cache` | Off |
 | `--clean` | Clear existing checkpoint and outputs before starting | Off |
-| `--no-archive` | Leave shard CSVs in place after merging | Off |
 | `--no-analytics` | Skip analytics | Off |
 | `--no-load` | Skip the DuckDB load | Off |
 | `--db-path` | DuckDB file, relative to the output directory | `wikipedia.duckdb` |
@@ -107,24 +102,13 @@ The pipeline always replaces the DuckDB file, since it has just rewritten the CS
 dedalus extract -i <dump.xml.bz2> -o <output-dir> [OPTIONS]
 ```
 
-Takes the same extraction flags as `pipeline` (`--csv-shards`, `--shard-count`, `--limit`, `--checkpoint-interval`, `--resume`, `--no-cache`, `--clean`, `--multistream-index`), plus `--dry-run`, which writes nothing.
+Takes the same extraction flags as `pipeline` (`--shard-count`, `--limit`, `--checkpoint-interval`, `--resume`, `--no-cache`, `--clean`, `--multistream-index`), plus `--dry-run`, which writes nothing.
 
-Extraction reads the dump in chunks of `--checkpoint-interval` pages.
+Extraction writes one file per CSV type (`nodes.csv`, `edges.csv`, ...), with rows in dump order, so two runs over the same dump write the same bytes.
+It reads the dump in chunks of `--checkpoint-interval` pages.
 After each chunk every file is flushed and a checkpoint is saved, recording where reading stopped and how long each CSV was.
 `--resume` cuts each CSV back to that length and continues from the next chunk.
 An interrupted run then ends with exactly the output of an uninterrupted one.
-
-### `merge-csvs`: Shard Merging
-
-Combines sharded CSVs (`nodes_000.csv`, ...) into single files, deduplicating category, image and external link nodes across shards.
-Analytics and load need the merged files.
-
-```bash
-dedalus merge-csvs -o <output-dir> [--archive]
-```
-
-The shards must be numbered `0..N` with no gaps.
-`--archive` moves them into `shards/` afterward, replacing any shards archived by an earlier run.
 
 ### `analytics`: Graph Analytics
 
@@ -137,13 +121,13 @@ dedalus analytics -o <output-dir> [OPTIONS]
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `-o, --output` | Directory holding the merged CSVs | Required |
+| `-o, --output` | Directory holding the extracted CSVs | Required |
 | `--pagerank-iterations` | Maximum PageRank iterations | `20` |
 | `--damping` | PageRank damping factor | `0.85` |
 
 ### `load`: DuckDB Load
 
-Copies the merged CSVs, and `analytics.csv` when it exists, into one DuckDB file.
+Copies the extracted CSVs, and `analytics.csv` when it exists, into one DuckDB file.
 
 ```bash
 dedalus load -o <output-dir> [OPTIONS]
@@ -151,7 +135,7 @@ dedalus load -o <output-dir> [OPTIONS]
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `-o, --output` | Directory holding the merged CSVs | Required |
+| `-o, --output` | Directory holding the extracted CSVs | Required |
 | `--db-path` | DuckDB file, relative to the output directory | `wikipedia.duckdb` |
 | `--clean` | Replace the database if it already exists | Off |
 
@@ -168,7 +152,7 @@ dedalus stats -o <output-dir>
 
 ### `tui`: Interactive Terminal UI
 
-A form for each operation (Extract, MergeCsvs, Analytics, Load), with live extraction stats and a scrolling log.
+A form for each operation (Extract, Analytics, Load), with live extraction stats and a scrolling log.
 
 ```bash
 dedalus tui
@@ -206,8 +190,7 @@ dedalus pipeline -i enwiki-multistream.xml.bz2 -o out/ -v
 dedalus pipeline -i enwiki-multistream.xml.bz2 -o out/ --no-load -v
 
 # Step by step
-dedalus extract -i enwiki-multistream.xml.bz2 -o out/ --csv-shards 14 -v
-dedalus merge-csvs -o out/ --archive
+dedalus extract -i enwiki-multistream.xml.bz2 -o out/ -v
 dedalus analytics -o out/
 dedalus load -o out/ --clean
 
@@ -231,10 +214,9 @@ output/
 ├── wikipedia.duckdb            # All of the above as DuckDB tables
 ├── index.cache                 # Cached title-to-id index
 ├── checkpoint.bin              # Resume state, removed when extraction completes
-├── blobs/
-│   ├── 000/{id}.json           # Article content
-│   └── ...
-└── shards/                     # Archived shard CSVs (after --archive)
+└── blobs/
+    ├── 000/{id}.json           # Article content
+    └── ...
 ```
 
 The CSV headers use a typed-column style (`id:ID`, `:START_ID`, `:TYPE`).
@@ -298,19 +280,18 @@ The analytics graph is estimated at about 8 bytes per link, around 2 GB for 200 
 Extraction holds the title index and the category, image and external link names seen so far.
 By estimate, together these can run to several GB.
 Plan for 16 GB of RAM or more and an SSD.
-In earlier benchmarks, 14 CSV shards extracted about 1.6 times faster than one.
 
 ## Architecture
 
 1. **Index**: streams the dump without article text, building a title-to-id map (`FxHashMap`) and a redirect table; redirect chains are followed up to 5 hops.
    With a multistream dump, streams are parsed in parallel.
 2. **Extract**: reads the dump again in ordered chunks, processing each chunk's pages in parallel with rayon.
-   Rows go to `page_id % csv_shards`; category, image and external link names are deduplicated with `DashSet`s.
-3. **Merge**: concatenates shards per CSV type, deduplicating shared nodes with `FxHashSet`; each merged file is written to a `.tmp` sibling and renamed.
-4. **Analytics**: builds a compressed sparse row graph from LINKS_TO edges in two passes over `edges.csv`.
+   One writer appends every row in dump order and deduplicates category, image and external link names with `FxHashSet`s.
+   Chunk N is written while chunk N+1 is processed and chunk N+2 is read.
+3. **Analytics**: builds a compressed sparse row graph from LINKS_TO edges in two passes over `edges.csv`.
    It then computes PageRank and label propagation, both in parallel with rayon, and degree.
    PageRank spreads the rank of pages with no outgoing links evenly, so ranks sum to 1.
-5. **Load**: one `CREATE TABLE ... AS SELECT ... FROM read_csv(...)` per CSV, with explicit column types.
+4. **Load**: one `CREATE TABLE ... AS SELECT ... FROM read_csv(...)` per CSV, with explicit column types.
 
 `docs/reference/internal/architecture.md` has the longer version.
 
@@ -332,11 +313,11 @@ git config core.hooksPath .githooks    # Run `just pre-push` before every push
 | Problem | Solution |
 |---------|----------|
 | Build cannot find `libduckdb` | `brew install duckdb`, or point `DUCKDB_LIB_DIR` and `DUCKDB_INCLUDE_DIR` at DuckDB's prebuilt library |
-| Slow extraction | Use `--release`, a multistream dump, and more `--csv-shards`; install `lbzip2` for standard dumps |
+| Slow extraction | Use `--release` and a multistream dump; install `lbzip2` for standard dumps |
 | "Multistream index does not match dump" | The dump is incomplete (often still downloading) or belongs to a different index |
 | Stale index cache | `--no-cache` to rebuild |
 | Interrupted extraction | `--resume` to continue, or `--clean` to restart |
-| Analytics or load says it needs merged CSVs | Run `dedalus merge-csvs -o <dir>` first, or extract with `--csv-shards 1` |
+| Analytics or load says no `nodes.csv` was found | Run `dedalus extract -o <dir>` first |
 | Load says the database already exists | Pass `--clean` to replace it |
 
 ## License

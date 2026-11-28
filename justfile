@@ -39,7 +39,7 @@ msrv:
 
 # Unit tests always build with unwinding, so this is the only check of the
 # shipped profile (panic = 'abort', no overflow checks, LTO).
-# The release binary end to end on a tiny dump: extract, merge, analytics, load.
+# The release binary end to end on a tiny dump: extract, analytics, load.
 smoke:
     #!/usr/bin/env bash
     set -euo pipefail

@@ -19,8 +19,6 @@ pub const CHECKPOINT_VERSION: u32 = 6;
 /// Pages per extraction chunk; a checkpoint is saved after each.
 pub const CHECKPOINT_INTERVAL: u32 = 10_000;
 
-pub const DEFAULT_CSV_SHARDS: u32 = 8;
-
 /// Approximate; turns a chunk size in pages into a number of streams.
 pub const PAGES_PER_STREAM: usize = 100;
 
@@ -29,8 +27,8 @@ pub const PAGES_PER_STREAM: usize = 100;
 /// 128 KB.
 pub const CSV_WRITER_BUF_SIZE: usize = 128 * 1024;
 
-/// 256 KB.
-pub const MERGE_BUF_SIZE: usize = 256 * 1024;
+/// 256 KB, for reading the CSVs back in analytics.
+pub const CSV_READER_BUF_SIZE: usize = 256 * 1024;
 
 /// 256 KB, for bz2 decompression and cache and checkpoint I/O.
 pub const BUFREADER_CAPACITY: usize = 256 * 1024;

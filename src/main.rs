@@ -38,11 +38,9 @@ enum Commands {
     Extract(ExtractArgs),
     /// Compute graph analytics (PageRank, communities, degree) into analytics.csv
     Analytics(AnalyticsArgs),
-    /// Merge sharded CSV files into single files
-    MergeCsvs(MergeCsvsArgs),
-    /// Load merged CSVs and analytics.csv into a DuckDB database file
+    /// Load the CSVs and analytics.csv into a DuckDB database file
     Load(LoadArgs),
-    /// Run the full pipeline: extract, merge, analytics, load
+    /// Run the full pipeline: extract, analytics, load
     Pipeline(PipelineArgs),
     /// Show output directory statistics
     Stats(StatsArgs),
@@ -110,7 +108,7 @@ struct ExtractArgs {
 
 #[derive(Args)]
 struct AnalyticsArgs {
-    /// Directory containing merged Dedalus CSV output files
+    /// Directory containing Dedalus CSV output files
     #[arg(short, long)]
     output: String,
 
@@ -125,7 +123,7 @@ struct AnalyticsArgs {
 
 #[derive(Args)]
 struct LoadArgs {
-    /// Directory containing merged Dedalus CSV output files
+    /// Directory containing Dedalus CSV output files
     #[arg(short, long)]
     output: String,
 
@@ -136,17 +134,6 @@ struct LoadArgs {
     /// Replace the database if it already exists
     #[arg(long)]
     clean: bool,
-}
-
-#[derive(Args)]
-struct MergeCsvsArgs {
-    /// Output directory containing sharded CSVs (e.g., nodes_000.csv, nodes_001.csv)
-    #[arg(short, long)]
-    output: String,
-
-    /// Archive sharded CSVs to output/shards/ after merging
-    #[arg(long)]
-    archive: bool,
 }
 
 #[derive(Args)]
@@ -353,14 +340,13 @@ fn run_pipeline(args: PipelineArgs) -> Result<()> {
     println!("    Size: {}", format_size(dump_size));
     println!();
 
-    // Extract and merge always run; analytics and load unless skipped.
-    let step_count = 2 + u32::from(!args.no_analytics) + u32::from(!args.no_load);
+    // Extract always runs; analytics and load unless skipped.
+    let step_count = 1 + u32::from(!args.no_analytics) + u32::from(!args.no_load);
 
     let mut step = 1;
     println!("==> Step {step}/{step_count}: Extracting Wikipedia dump...");
     println!("    Input:       {}", args.input);
     println!("    Output:      {}", args.output);
-    println!("    CSV shards:  {}", args.csv_shards);
     println!("    Blob shards: {}", args.shard_count);
     if let Some(limit) = args.limit {
         println!("    Limit:       {} pages", limit);
@@ -380,18 +366,6 @@ fn run_pipeline(args: PipelineArgs) -> Result<()> {
         multistream_index: args.multistream_index.clone(),
     })
     .context("Extraction step failed")?;
-
-    step += 1;
-    if args.csv_shards > 1 {
-        println!();
-        if !args.no_archive {
-            println!("==> Archiving sharded CSV files...");
-            dedalus::merge::archive_shards(&args.output).context("Shard archiving failed")?;
-        }
-    } else {
-        println!();
-        println!("==> Step {step}/{step_count}: Skipping merge (csv-shards=1)");
-    }
 
     if args.no_analytics {
         println!();
@@ -516,18 +490,6 @@ fn run_stats(args: StatsArgs) -> Result<()> {
         println!();
     }
 
-    let shards_dir = output_dir.join("shards");
-    if shards_dir.exists() {
-        let shard_count = fs::read_dir(&shards_dir)
-            .map(|entries| entries.filter_map(|e| e.ok()).count())
-            .unwrap_or(0);
-        if shard_count > 0 {
-            println!("Archived Shards:");
-            println!("  {} files in {}/shards/", shard_count, args.output);
-            println!();
-        }
-    }
-
     let total_size = dir_size(output_dir);
     println!("Total size: {}", format_size(total_size));
     println!();
@@ -595,17 +557,6 @@ fn main() -> ExitCode {
         Commands::Extract(args) => run_extract(args),
         Commands::Analytics(args) => run_analytics(args),
         Commands::Load(args) => run_load(args),
-        Commands::MergeCsvs(args) => {
-            let output = args.output.clone();
-            let archive = args.archive;
-            dedalus::merge::merge_detected_shards(&output).and_then(|_shard_count| {
-                if archive {
-                    dedalus::merge::archive_shards(&output)
-                } else {
-                    Ok(())
-                }
-            })
-        }
         Commands::Pipeline(args) => run_pipeline(args),
         Commands::Stats(args) => run_stats(args),
         Commands::Tui => unreachable!(),

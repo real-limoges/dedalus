@@ -113,12 +113,6 @@ pub fn start_operation(app: &mut App) {
                 crate::load::run_load(&config).map(|_stats| ())
             });
         }
-        Operation::MergeCsvs => {
-            let output = app.merge_config.output.clone();
-            spawn_worker(done, error, move || {
-                crate::merge::merge_detected_shards(&output).map(|_shard_count| ())
-            });
-        }
     }
 }
 

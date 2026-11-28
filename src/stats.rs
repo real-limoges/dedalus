@@ -309,7 +309,7 @@ mod tests {
         let stats = ExtractionStats::new();
         stats.inc_articles();
         stats.add_edges(10);
-        stats.blobs();
+        stats.add_blobs(1);
         stats.add_invalid_links(2);
         stats.inc_articles();
         stats.add_edges(5);

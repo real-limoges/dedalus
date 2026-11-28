@@ -3,7 +3,7 @@
 
 use crate::atomic_file::write_atomically;
 use crate::config;
-use crate::csv_util::{self, CsvLayout, CsvType};
+use crate::csv_util::{self, CsvType};
 use crate::models::EdgeType;
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
@@ -83,12 +83,7 @@ pub fn run_analytics(config: &AnalyticsConfig) -> Result<AnalyticsStats> {
     let start = Instant::now();
     let output_dir = &config.output_dir;
 
-    if csv_util::detect_csv_layout(output_dir)? != CsvLayout::Single {
-        bail!(
-            "Analytics requires merged CSVs (nodes.csv, edges.csv).\n\
-             Run 'dedalus merge-csvs -o {output_dir}' first, or extract with --csv-shards 1."
-        );
-    }
+    csv_util::require_csvs(output_dir)?;
 
     let GraphBuild {
         graph,
@@ -142,8 +137,8 @@ pub fn run_analytics(config: &AnalyticsConfig) -> Result<AnalyticsStats> {
 
 /// Reads edges twice (count, then fill) so no per-node `Vec` is ever held.
 fn build_graph(output_dir: &str) -> Result<GraphBuild> {
-    let nodes_path = Path::new(output_dir).join(CsvType::Nodes.merged_file_name());
-    let edges_path = Path::new(output_dir).join(CsvType::Edges.merged_file_name());
+    let nodes_path = Path::new(output_dir).join(CsvType::Nodes.file_name());
+    let edges_path = Path::new(output_dir).join(CsvType::Edges.file_name());
 
     let (dense_to_wiki, id_map, duplicate_nodes) = read_node_ids(&nodes_path)?;
     if duplicate_nodes > 0 {
@@ -227,7 +222,7 @@ impl DenseIds {
 
 fn open_csv(path: &Path) -> Result<csv::Reader<std::fs::File>> {
     csv::ReaderBuilder::new()
-        .buffer_capacity(config::MERGE_BUF_SIZE)
+        .buffer_capacity(config::CSV_READER_BUF_SIZE)
         .from_path(path)
         .with_context(|| format!("Failed to open {}", path.display()))
 }
@@ -706,14 +701,13 @@ mod tests {
     }
 
     #[test]
-    fn run_analytics_requires_merged_csvs() {
+    fn run_analytics_requires_nodes_csv() {
         let dir = TempDir::new().unwrap();
-        std::fs::write(dir.path().join("nodes_000.csv"), "id:ID,title,:LABEL\n").unwrap();
         let config = AnalyticsConfig {
             output_dir: dir.path().to_str().unwrap().to_string(),
             ..Default::default()
         };
         let err = run_analytics(&config).unwrap_err();
-        assert!(err.to_string().contains("requires merged CSVs"));
+        assert!(err.to_string().contains("nodes.csv found"));
     }
 }

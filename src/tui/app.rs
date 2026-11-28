@@ -27,7 +27,6 @@ pub enum Outcome {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Operation {
     Extract,
-    MergeCsvs,
     Analytics,
     Load,
 }
@@ -36,7 +35,6 @@ impl Operation {
     pub fn label(&self) -> &str {
         match self {
             Operation::Extract => "Extract",
-            Operation::MergeCsvs => "MergeCsvs",
             Operation::Analytics => "Analytics",
             Operation::Load => "Load",
         }
@@ -44,12 +42,7 @@ impl Operation {
 
     /// Tab order, which is pipeline order.
     pub fn all() -> &'static [Operation] {
-        &[
-            Operation::Extract,
-            Operation::MergeCsvs,
-            Operation::Analytics,
-            Operation::Load,
-        ]
+        &[Operation::Extract, Operation::Analytics, Operation::Load]
     }
 }
 
@@ -80,11 +73,6 @@ pub enum LoadField {
     Clean,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum MergeField {
-    Output,
-}
-
 pub static EXTRACT_FIELDS: &[ExtractField] = &[
     ExtractField::Input,
     ExtractField::Output,
@@ -104,8 +92,6 @@ pub static ANALYTICS_FIELDS: &[AnalyticsField] = &[
 ];
 
 pub static LOAD_FIELDS: &[LoadField] = &[LoadField::Output, LoadField::DbPath, LoadField::Clean];
-
-pub static MERGE_FIELDS: &[MergeField] = &[MergeField::Output];
 
 pub struct ExtractConfig {
     pub input: String,
@@ -167,18 +153,6 @@ impl Default for LoadConfigTui {
     }
 }
 
-pub struct MergeConfig {
-    pub output: String,
-}
-
-impl Default for MergeConfig {
-    fn default() -> Self {
-        Self {
-            output: "output".to_string(),
-        }
-    }
-}
-
 pub struct App {
     pub screen: Screen,
     pub operation: Operation,
@@ -186,7 +160,6 @@ pub struct App {
     pub extract_config: ExtractConfig,
     pub load_config: LoadConfigTui,
     pub analytics_config: AnalyticsConfigTui,
-    pub merge_config: MergeConfig,
     pub status_message: String,
     pub error_message: Option<String>,
 
@@ -217,7 +190,6 @@ impl App {
             extract_config: ExtractConfig::default(),
             load_config: LoadConfigTui::default(),
             analytics_config: AnalyticsConfigTui::default(),
-            merge_config: MergeConfig::default(),
             status_message: "Ready".to_string(),
             error_message: None,
 
@@ -242,7 +214,6 @@ impl App {
             Operation::Extract => EXTRACT_FIELDS.len(),
             Operation::Load => LOAD_FIELDS.len(),
             Operation::Analytics => ANALYTICS_FIELDS.len(),
-            Operation::MergeCsvs => MERGE_FIELDS.len(),
         }
     }
 
@@ -257,7 +228,6 @@ impl App {
             ),
             Operation::Load => LOAD_FIELDS[self.field_index] == LoadField::Clean,
             Operation::Analytics => false,
-            Operation::MergeCsvs => false,
         }
     }
 
@@ -278,7 +248,6 @@ impl App {
                 }
             }
             Operation::Analytics => {}
-            Operation::MergeCsvs => {}
         }
     }
 
@@ -304,9 +273,6 @@ impl App {
                     Some(&mut self.analytics_config.pagerank_iterations)
                 }
                 AnalyticsField::Damping => Some(&mut self.analytics_config.damping),
-            },
-            Operation::MergeCsvs => match MERGE_FIELDS[self.field_index] {
-                MergeField::Output => Some(&mut self.merge_config.output),
             },
         }
     }
@@ -356,12 +322,6 @@ impl App {
                 }
                 if self.load_config.db_path.is_empty() {
                     return Err("DB path is required".to_string());
-                }
-                Ok(())
-            }
-            Operation::MergeCsvs => {
-                if self.merge_config.output.is_empty() {
-                    return Err("Output directory is required".to_string());
                 }
                 Ok(())
             }
