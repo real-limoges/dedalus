@@ -1,11 +1,11 @@
-//! Load pass: one DuckDB table per merged CSV, with explicit column types so
+//! Load pass: one DuckDB table per CSV, with explicit column types so
 //! the typed headers (`id:ID`, `:START_ID`) are not parsed.
 //!
 //! Built in `<db>.tmp` and renamed, so a failed build keeps the old database.
 //! The old one is removed just before the rename, so a failed rename loses it.
 
 use crate::analytics::ANALYTICS_FILE;
-use crate::csv_util::{self, CsvLayout, CsvType};
+use crate::csv_util::{self, CsvType};
 use anyhow::{Context, Result, bail};
 use duckdb::Connection;
 use std::fs;
@@ -106,7 +106,7 @@ fn table_spec(csv_type: CsvType) -> TableSpec {
     };
     TableSpec {
         name,
-        file: csv_type.merged_file_name(),
+        file: csv_type.file_name(),
         columns,
         select,
     }
@@ -129,12 +129,7 @@ pub fn run_load(config: &LoadConfig) -> Result<LoadStats> {
     let db_path = config.resolved_db_path();
 
     // Check every input before touching any database file.
-    if csv_util::detect_csv_layout(output_dir)? != CsvLayout::Single {
-        bail!(
-            "Load requires merged CSVs.\n\
-             Run 'dedalus merge-csvs -o {output_dir}' first, or extract with --csv-shards 1."
-        );
-    }
+    csv_util::require_csvs(output_dir)?;
     let mut specs: Vec<TableSpec> = CsvType::ALL.iter().map(|&t| table_spec(t)).collect();
     for spec in &specs {
         let path = Path::new(output_dir).join(&spec.file);
@@ -242,7 +237,7 @@ mod tests {
         for &csv_type in CsvType::ALL {
             let header = csv_type.header().join(",");
             std::fs::write(
-                dir.join(csv_type.merged_file_name()),
+                dir.join(csv_type.file_name()),
                 format!("{header}\n{}", rows(csv_type)),
             )
             .unwrap();

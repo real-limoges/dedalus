@@ -1,4 +1,4 @@
-//! The whole pipeline, from bz2 XML through extraction, merge, analytics and the DuckDB load.
+//! The whole pipeline, from bz2 XML through extraction, analytics and the DuckDB load.
 //! Most tests share `sample_xml()`, so every expected value traces to one input:
 //! 2 articles, 1 redirect ("Rust") and 2 special pages (a File and a Category).
 
@@ -6,10 +6,10 @@ use bzip2::Compression;
 use bzip2::write::BzEncoder;
 use dedalus::analytics::{self, AnalyticsConfig};
 use dedalus::checkpoint::{self, CheckpointManager, ResumePoint, RunIdentity};
+use dedalus::csv_util::CsvType;
 use dedalus::extract::{ExtractionConfig, run_extraction};
 use dedalus::index::WikiIndex;
 use dedalus::load::{self, LoadConfig};
-use dedalus::merge;
 use dedalus::models::{ArticleBlob, PageType};
 use dedalus::parser::WikiReader;
 use std::io::Write;
@@ -110,7 +110,6 @@ fn make_config<'a>(
     input_path: &'a str,
     output_dir: &'a str,
     index: &'a WikiIndex,
-    csv_shards: u32,
     limit: Option<u64>,
     dry_run: bool,
 ) -> ExtractionConfig<'a> {
@@ -119,7 +118,6 @@ fn make_config<'a>(
         output_dir,
         index,
         shard_count: 1000,
-        csv_shards,
         limit,
         dry_run,
         // Two pages per chunk, so the fixture spans several chunks.
@@ -244,7 +242,6 @@ fn extraction_produces_csv_files() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
@@ -281,7 +278,6 @@ fn extraction_creates_edges() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
@@ -313,7 +309,6 @@ fn extraction_writes_json_blobs() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
@@ -345,7 +340,6 @@ fn extraction_dry_run_writes_no_files() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         true,
     );
@@ -359,7 +353,91 @@ fn extraction_dry_run_writes_no_files() {
 }
 
 #[test]
-fn extraction_respects_limit() {
+fn extraction_writes_one_file_per_csv_type() {
+    let tmp = create_bz2_xml(sample_xml());
+    let dir = TempDir::new().unwrap();
+    let input = tmp.path().to_str().unwrap();
+    let index = WikiIndex::build(input).unwrap();
+    run_extraction(&make_config(
+        input,
+        dir.path().to_str().unwrap(),
+        &index,
+        None,
+        false,
+    ))
+    .unwrap();
+
+    let mut written: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".csv"))
+        .collect();
+    written.sort();
+    let mut expected: Vec<String> = CsvType::ALL.iter().map(|t| t.file_name()).collect();
+    expected.sort();
+    assert_eq!(written, expected);
+}
+
+#[test]
+fn two_runs_write_identical_csvs() {
+    let tmp = create_bz2_xml(&chain_xml(20));
+    let input = tmp.path().to_str().unwrap();
+    let index = WikiIndex::build(input).unwrap();
+    let (a, b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    for dir in [&a, &b] {
+        run_extraction(&make_config(
+            input,
+            dir.path().to_str().unwrap(),
+            &index,
+            None,
+            false,
+        ))
+        .unwrap();
+    }
+    for csv_type in CsvType::ALL {
+        let name = csv_type.file_name();
+        assert_eq!(
+            std::fs::read(a.path().join(&name)).unwrap(),
+            std::fs::read(b.path().join(&name)).unwrap(),
+            "{name} differs between runs"
+        );
+    }
+}
+
+#[test]
+fn rows_come_out_in_dump_order() {
+    let tmp = create_bz2_xml(&chain_xml(20));
+    let input = tmp.path().to_str().unwrap();
+    let index = WikiIndex::build(input).unwrap();
+    let dir = TempDir::new().unwrap();
+    run_extraction(&make_config(
+        input,
+        dir.path().to_str().unwrap(),
+        &index,
+        None,
+        false,
+    ))
+    .unwrap();
+
+    let nodes: String = (1..=20)
+        .map(|id| format!("{id},Page {id},Page\n"))
+        .collect();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("nodes.csv")).unwrap(),
+        format!("id:ID,title,:LABEL\n{nodes}"),
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("categories.csv")).unwrap(),
+        "id:ID(Category),name,:LABEL\n\
+        Group 1,Group 1,Category\n\
+        Group 2,Group 2,Category\n\
+        Group 0,Group 0,Category\n"
+    );
+}
+
+#[test]
+fn exraction_respects_limit() {
     let tmp = create_bz2_xml(sample_xml());
     let output_dir = TempDir::new().unwrap();
     let index = WikiIndex::build(tmp.path().to_str().unwrap()).unwrap();
@@ -368,7 +446,6 @@ fn extraction_respects_limit() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         Some(1),
         true,
     );
@@ -388,7 +465,6 @@ fn nodes_csv_has_typed_headers_and_numeric_ids() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
@@ -421,7 +497,6 @@ fn edges_csv_has_typed_headers_and_known_types() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
@@ -463,7 +538,6 @@ fn extraction_produces_category_files() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
@@ -499,7 +573,6 @@ fn extraction_produces_images_csv() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
@@ -532,7 +605,6 @@ fn extraction_produces_external_links_csv() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
@@ -565,7 +637,6 @@ fn blob_contains_enriched_data() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
@@ -607,7 +678,6 @@ fn extraction_finds_see_also_edges() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
@@ -630,7 +700,6 @@ fn edges_exclude_namespace_links() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
@@ -656,7 +725,6 @@ fn abstract_is_the_lead_without_infobox_or_later_sections() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
@@ -680,96 +748,6 @@ fn abstract_is_the_lead_without_infobox_or_later_sections() {
             blob.abstract_text
         );
     }
-}
-
-// ---------------------------------------------------------------------------
-// CSV sharding tests
-// ---------------------------------------------------------------------------
-
-#[test]
-fn sharded_csv_produces_numbered_files() {
-    let tmp = create_bz2_xml(sample_xml());
-    let output_dir = TempDir::new().unwrap();
-    let index = WikiIndex::build(tmp.path().to_str().unwrap()).unwrap();
-
-    let config = make_config(
-        tmp.path().to_str().unwrap(),
-        output_dir.path().to_str().unwrap(),
-        &index,
-        4,
-        None,
-        false,
-    );
-    let stats = run_extraction(&config).unwrap();
-
-    assert_eq!(stats.articles(), 2);
-
-    assert!(!output_dir.path().join("nodes.csv").exists());
-    assert!(!output_dir.path().join("edges.csv").exists());
-
-    for base in &[
-        "nodes",
-        "edges",
-        "categories",
-        "article_categories",
-        "image_nodes",
-        "article_images",
-        "external_link_nodes",
-        "article_external_links",
-    ] {
-        for shard in 0..4u32 {
-            let path = output_dir.path().join(format!("{}_{:03}.csv", base, shard));
-            assert!(path.exists(), "Missing shard file: {:?}", path);
-        }
-    }
-
-    for shard in 0..4u32 {
-        let path = output_dir.path().join(format!("nodes_{:03}.csv", shard));
-        let content = std::fs::read_to_string(&path).unwrap();
-        let lines: Vec<&str> = content.trim().lines().collect();
-        assert!(lines[0].contains("id:ID"), "Shard {} missing header", shard);
-    }
-
-    let mut total_records = 0;
-    for shard in 0..4u32 {
-        let path = output_dir.path().join(format!("nodes_{:03}.csv", shard));
-        let mut rdr = csv::Reader::from_path(&path).unwrap();
-        total_records += rdr.records().count();
-    }
-    assert_eq!(total_records, 2, "Total node records across shards");
-}
-
-#[test]
-fn single_csv_shard_produces_original_filenames() {
-    let tmp = create_bz2_xml(sample_xml());
-    let output_dir = TempDir::new().unwrap();
-    let index = WikiIndex::build(tmp.path().to_str().unwrap()).unwrap();
-
-    let config = make_config(
-        tmp.path().to_str().unwrap(),
-        output_dir.path().to_str().unwrap(),
-        &index,
-        1,
-        None,
-        false,
-    );
-    run_extraction(&config).unwrap();
-
-    assert!(output_dir.path().join("nodes.csv").exists());
-    assert!(output_dir.path().join("edges.csv").exists());
-    assert!(output_dir.path().join("categories.csv").exists());
-    assert!(output_dir.path().join("article_categories.csv").exists());
-    assert!(output_dir.path().join("image_nodes.csv").exists());
-    assert!(output_dir.path().join("article_images.csv").exists());
-    assert!(output_dir.path().join("external_link_nodes.csv").exists());
-    assert!(
-        output_dir
-            .path()
-            .join("article_external_links.csv")
-            .exists()
-    );
-
-    assert!(!output_dir.path().join("nodes_000.csv").exists());
 }
 
 // ---------------------------------------------------------------------------
@@ -811,15 +789,15 @@ fn resume_after_a_crash_matches_an_uninterrupted_run() {
 
     let full_dir = TempDir::new().unwrap();
     let full_out = full_dir.path().to_str().unwrap();
-    run_extraction(&make_config(input, full_out, &index, 1, None, false)).unwrap();
+    run_extraction(&make_config(input, full_out, &index, None, false)).unwrap();
 
     // First attempt: checkpoints every 2 pages, stopped by --limit at 9 pages.
     // Page 9 is written but no checkpoint covers it, as after a crash.
     let dir = TempDir::new().unwrap();
     let out = dir.path().to_str().unwrap();
-    let identity = RunIdentity::of(input, out, 1000, 1, false).unwrap();
+    let identity = RunIdentity::of(input, out, 1000, false).unwrap();
     let mgr = CheckpointManager::new(identity.clone());
-    let mut first = make_config(input, out, &index, 1, Some(9), false);
+    let mut first = make_config(input, out, &index, Some(9), false);
     first.checkpoint_mgr = Some(&mgr);
     run_extraction(&first).unwrap();
 
@@ -835,21 +813,17 @@ fn resume_after_a_crash_matches_an_uninterrupted_run() {
     let cp = checkpoint::load_if_valid(&identity).unwrap().unwrap();
     assert_eq!(cp.resume_point, ResumePoint::AfterPages(8));
 
-    let mut second = make_config(input, out, &index, 1, None, false);
+    let mut second = make_config(input, out, &index, None, false);
     second.resume_from = Some(&cp);
     second.checkpoint_mgr = Some(&mgr);
     let stats = run_extraction(&second).unwrap();
 
     assert_eq!(stats.articles(), 20);
-    for name in [
-        "nodes.csv",
-        "edges.csv",
-        "categories.csv",
-        "article_categories.csv",
-    ] {
+    for csv_type in CsvType::ALL {
+        let name = csv_type.file_name();
         assert_eq!(
-            sorted_lines(&full_dir.path().join(name)),
-            sorted_lines(&dir.path().join(name)),
+            std::fs::read(full_dir.path().join(&name)).unwrap(),
+            std::fs::read(dir.path().join(&name)).unwrap(),
             "{name} differs after resume"
         );
     }
@@ -866,7 +840,6 @@ fn limit_stops_reading_and_is_exact_across_chunks() {
         input,
         dir.path().to_str().unwrap(),
         &index,
-        1,
         Some(7),
         false,
     ))
@@ -880,19 +853,18 @@ fn limit_stops_reading_and_is_exact_across_chunks() {
 }
 
 // ---------------------------------------------------------------------------
-// End to end: extract -> merge -> analytics -> load
+// End to end: extract -> analytics -> load
 // ---------------------------------------------------------------------------
 
 #[test]
-fn sharded_extraction_round_trips_into_duckdb() {
+fn extraction_round_trips_into_duckdb() {
     let tmp = create_bz2_xml(sample_xml());
     let input = tmp.path().to_str().unwrap();
     let index = WikiIndex::build(input).unwrap();
     let dir = TempDir::new().unwrap();
     let out = dir.path().to_str().unwrap();
 
-    run_extraction(&make_config(input, out, &index, 2, None, false)).unwrap();
-    merge::merge_csv_shards(out, 2).unwrap();
+    run_extraction(&make_config(input, out, &index, None, false)).unwrap();
     let analytics_stats = analytics::run_analytics(&AnalyticsConfig {
         output_dir: out.to_string(),
         ..Default::default()

@@ -228,9 +228,6 @@ fn done_message(operation: Operation, outcome: Outcome) -> String {
             crate::analytics::ANALYTICS_FILE
         ),
         (Outcome::Completed, Operation::Load) => "DuckDB load completed successfully".to_string(),
-        (Outcome::Completed, Operation::MergeCsvs) => {
-            "CSV merge completed successfully".to_string()
-        }
     }
 }
 

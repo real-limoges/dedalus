@@ -25,7 +25,6 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 use tracing::{debug, info, warn};
 
@@ -41,7 +40,7 @@ enum OpenMode {
     Resume,
 }
 
-/// One file per shard, chosen by `page_id % csv_shards`.
+/// A fresh file starts with its header; a resumed one is appended to as it stands.
 fn open_csv(
     output_dir: &str,
     file_name: &str,
@@ -95,12 +94,7 @@ impl EntityFiles {
             OpenMode::Fresh | OpenMode::DryRun => FxHashSet::default(),
         };
         let open = |csv_type: CsvType| {
-            open_csv(
-                output_dir,
-                &csv_type.merged_file_name(),
-                csv_type.header(),
-                mode,
-            )
+            open_csv(output_dir, &csv_type.file_name(), csv_type.header(), mode)
         };
         Ok(Self {
             nodes: open(nodes)?,
@@ -147,12 +141,7 @@ struct OutputFiles {
 impl OutputFiles {
     fn open(output_dir: &str, mode: OpenMode) -> Result<Self> {
         let open = |csv_type: CsvType| {
-            open_csv(
-                output_dir,
-                &csv_type.merged_file_name(),
-                csv_type.header(),
-                mode,
-            )
+            open_csv(output_dir, &csv_type.file_name(), csv_type.header(), mode)
         };
         let entity = |files, names| EntityFiles::open(output_dir, files, names, mode);
         Ok(Self {
@@ -208,7 +197,7 @@ impl OutputFiles {
         CsvType::ALL
             .iter()
             .map(|csv_type| {
-                let name = csv_type.merged_file_name();
+                let name = csv_type.file_name();
                 let path = Path::new(&self.output_dir).join(&name);
                 let len = fs::metadata(&path)
                     .with_context(|| format!("Failed to stat {}", path.display()))?
@@ -219,7 +208,7 @@ impl OutputFiles {
     }
 }
 
-/// What the writer does afte ra chunk's rows are on disk
+/// What the writer does after a chunk's rows are on disk
 #[derive(Clone, Copy)]
 enum AfterChunk {
     Checkpoint { point: ResumePoint, pages_read: u64 },
@@ -273,7 +262,7 @@ fn truncate_to_checkpoint(output_dir: &str, csv_lengths: &[(String, u64)]) -> Re
 
 /// Names already in a node CSV, so a resumed run does not repeat them.
 fn seen_names_in(output_dir: &str, csv_type: CsvType) -> Result<FxHashSet<String>> {
-    let name = csv_type.merged_file_name();
+    let name = csv_type.file_name();
     let path = Path::new(output_dir).join(&name);
     let mut reader = csv::Reader::from_path(&path)
         .with_context(|| format!("Failed to read {}", path.display()))?;
