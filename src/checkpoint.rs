@@ -41,7 +41,6 @@ pub struct RunIdentity {
     pub input_size: u64,
     pub output_dir: String,
     pub shard_count: u32,
-    pub csv_shards: u32,
     pub multistream: bool,
 }
 
@@ -50,7 +49,6 @@ impl RunIdentity {
         input_path: &str,
         output_dir: &str,
         shard_count: u32,
-        csv_shards: u32,
         multistream: bool,
     ) -> Result<Self> {
         let metadata = fs::metadata(input_path)
@@ -67,7 +65,6 @@ impl RunIdentity {
             input_size: metadata.len(),
             output_dir: output_dir.to_string(),
             shard_count,
-            csv_shards,
             multistream,
         })
     }
@@ -208,7 +205,7 @@ mod tests {
     }
 
     fn identity(input: &Path, output: &str, shard_count: u32) -> RunIdentity {
-        RunIdentity::of(input.to_str().unwrap(), output, shard_count, 1, false).unwrap()
+        RunIdentity::of(input.to_str().unwrap(), output, shard_count, false).unwrap()
     }
 
     fn save_sample(id: &RunIdentity, stats: &ExtractionStats) {

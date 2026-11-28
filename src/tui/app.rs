@@ -57,7 +57,6 @@ impl Operation {
 pub enum ExtractField {
     Input,
     Output,
-    CsvShards,
     BlobShards,
     Limit,
     Checkpoint,
@@ -89,7 +88,6 @@ pub enum MergeField {
 pub static EXTRACT_FIELDS: &[ExtractField] = &[
     ExtractField::Input,
     ExtractField::Output,
-    ExtractField::CsvShards,
     ExtractField::BlobShards,
     ExtractField::Limit,
     ExtractField::Checkpoint,
@@ -112,7 +110,6 @@ pub static MERGE_FIELDS: &[MergeField] = &[MergeField::Output];
 pub struct ExtractConfig {
     pub input: String,
     pub output: String,
-    pub csv_shards: String,
     pub blob_shards: String,
     pub limit: String,
     pub checkpoint: String,
@@ -127,7 +124,6 @@ impl Default for ExtractConfig {
         Self {
             input: String::new(),
             output: "output".to_string(),
-            csv_shards: crate::config::DEFAULT_CSV_SHARDS.to_string(),
             blob_shards: crate::config::SHARD_COUNT.to_string(),
             limit: String::new(),
             checkpoint: crate::config::CHECKPOINT_INTERVAL.to_string(),
@@ -292,7 +288,6 @@ impl App {
             Operation::Extract => match EXTRACT_FIELDS[self.field_index] {
                 ExtractField::Input => Some(&mut self.extract_config.input),
                 ExtractField::Output => Some(&mut self.extract_config.output),
-                ExtractField::CsvShards => Some(&mut self.extract_config.csv_shards),
                 ExtractField::BlobShards => Some(&mut self.extract_config.blob_shards),
                 ExtractField::Limit => Some(&mut self.extract_config.limit),
                 ExtractField::Checkpoint => Some(&mut self.extract_config.checkpoint),
@@ -324,9 +319,6 @@ impl App {
                 }
                 if self.extract_config.output.is_empty() {
                     return Err("Output directory is required".to_string());
-                }
-                if !matches!(self.extract_config.csv_shards.parse::<u32>(), Ok(n) if n >= 1) {
-                    return Err("CSV shards must be a number of at least 1".to_string());
                 }
                 if !matches!(self.extract_config.blob_shards.parse::<u32>(), Ok(n) if n >= 1) {
                     return Err("Blob shards must be a number of at least 1".to_string());
