@@ -40,7 +40,6 @@ fn extract_job(config: &ExtractConfig) -> Result<ExtractJob> {
         input: config.input.clone(),
         output: config.output.clone(),
         shard_count: config.blob_shards.parse().context("Invalid blob shards")?,
-        csv_shards: config.csv_shards.parse().context("Invalid CSV shards")?,
         limit,
         dry_run: config.dry_run,
         resume: config.resume,

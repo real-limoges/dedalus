@@ -111,9 +111,6 @@ fn draw_extract_form(f: &mut Frame, app: &App, area: Rect) {
                 ExtractField::Output => {
                     field_line("Output dir:", &cfg.output, selected, false, false)
                 }
-                ExtractField::CsvShards => {
-                    field_line("CSV shards:", &cfg.csv_shards, selected, false, false)
-                }
                 ExtractField::BlobShards => {
                     field_line("Blob shards:", &cfg.blob_shards, selected, false, false)
                 }

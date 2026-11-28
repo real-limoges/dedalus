@@ -16,15 +16,16 @@ use crate::parser::WikiReader;
 use crate::stats::ExtractionStats;
 use crate::title::{is_namespace_link, normalize_title};
 use anyhow::{Context, Result, ensure};
-use dashmap::DashSet;
 use indicatif::ProgressBar;
 use rayon::prelude::*;
+use rustc_hash::FxHashSet;
 use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 use tracing::{debug, info, warn};
 
@@ -41,43 +42,6 @@ enum OpenMode {
 }
 
 /// One file per shard, chosen by `page_id % csv_shards`.
-struct ShardedCsvWriter {
-    file_names: Vec<String>,
-    writers: Vec<Mutex<CsvRowWriter>>,
-}
-
-impl ShardedCsvWriter {
-    fn open(output_dir: &str, csv_type: CsvType, csv_shards: u32, mode: OpenMode) -> Result<Self> {
-        let file_names = csv_type.file_names(csv_shards);
-        let writers = file_names
-            .iter()
-            .map(|name| open_csv(output_dir, name, csv_type.header(), mode).map(Mutex::new))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
-            file_names,
-            writers,
-        })
-    }
-
-    fn shard_for(&self, page_id: u32) -> Result<MutexGuard<'_, CsvRowWriter>> {
-        let idx = (page_id as usize) % self.writers.len();
-        self.writers[idx]
-            .lock()
-            .map_err(|_| anyhow::anyhow!("CSV writer lock poisoned (a writer thread panicked)"))
-    }
-
-    fn flush(&self) -> Result<()> {
-        for (name, writer) in self.file_names.iter().zip(&self.writers) {
-            writer
-                .lock()
-                .map_err(|_| anyhow::anyhow!("CSV writer lock poisoned"))?
-                .flush()
-                .with_context(|| format!("Failed to write {name}"))?;
-        }
-        Ok(())
-    }
-}
-
 fn open_csv(
     output_dir: &str,
     file_name: &str,
@@ -111,64 +75,180 @@ fn open_csv(
     Ok(writer)
 }
 
-struct CsvOutputs {
-    nodes: ShardedCsvWriter,
-    edges: ShardedCsvWriter,
-    categories: ShardedCsvWriter,
-    article_categories: ShardedCsvWriter,
-    image_nodes: ShardedCsvWriter,
-    article_images: ShardedCsvWriter,
-    external_link_nodes: ShardedCsvWriter,
-    article_external_links: ShardedCsvWriter,
+struct EntityFiles {
+    nodes: CsvRowWriter,
+    relationships: CsvRowWriter,
+    seen: FxHashSet<String>,
+    label: &'static str,
+    rel_type: &'static str,
 }
 
-impl CsvOutputs {
-    fn open(output_dir: &str, csv_shards: u32, mode: OpenMode) -> Result<Self> {
-        let open = |csv_type| ShardedCsvWriter::open(output_dir, csv_type, csv_shards, mode);
+impl EntityFiles {
+    fn open(
+        output_dir: &str,
+        (nodes, relationships): (CsvType, CsvType),
+        (label, rel_type): (&'static str, &'static str),
+        mode: OpenMode,
+    ) -> Result<Self> {
+        let seen = match mode {
+            OpenMode::Resume => seen_names_in(output_dir, nodes)?,
+            OpenMode::Fresh | OpenMode::DryRun => FxHashSet::default(),
+        };
+        let open = |csv_type: CsvType| {
+            open_csv(
+                output_dir,
+                &csv_type.merged_file_name(),
+                csv_type.header(),
+                mode,
+            )
+        };
         Ok(Self {
-            nodes: open(CsvType::Nodes)?,
-            edges: open(CsvType::Edges)?,
-            categories: open(CsvType::Categories)?,
-            article_categories: open(CsvType::ArticleCategories)?,
-            image_nodes: open(CsvType::ImageNodes)?,
-            article_images: open(CsvType::ArticleImages)?,
-            external_link_nodes: open(CsvType::ExternalLinkNodes)?,
-            article_external_links: open(CsvType::ArticleExternalLinks)?,
+            nodes: open(nodes)?,
+            relationships: open(relationships)?,
+            seen,
+            label,
+            rel_type,
         })
     }
 
-    fn all(&self) -> [&ShardedCsvWriter; 8] {
-        [
-            &self.nodes,
-            &self.edges,
-            &self.categories,
-            &self.article_categories,
-            &self.image_nodes,
-            &self.article_images,
-            &self.external_link_nodes,
-            &self.article_external_links,
-        ]
+    /// Node rows for new names, relationship rows for all. Returns the new count
+    fn write(&mut self, id_str: &str, names: &[String]) -> Result<u64> {
+        let mut new = 0;
+        for name in names {
+            if !self.seen.contains(name) {
+                self.seen.insert(name.clone());
+                self.nodes
+                    .write_record([name.as_str(), name.as_str(), self.label])?;
+                new += 1;
+            }
+            self.relationships
+                .write_record([id_str, name.as_str(), self.rel_type])?;
+        }
+        Ok(new)
     }
 
-    /// A write error held back by a buffer surfaces here.
-    fn flush(&self) -> Result<()> {
-        self.all().iter().try_for_each(|w| w.flush())
+    fn flush(&mut self) -> Result<()> {
+        self.nodes.flush()?;
+        self.relationships.flush()?;
+        Ok(())
+    }
+}
+
+/// Written by one owner in dump order
+struct OutputFiles {
+    output_dir: String,
+    nodes: CsvRowWriter,
+    edges: CsvRowWriter,
+    categories: EntityFiles,
+    images: EntityFiles,
+    external_links: EntityFiles,
+}
+
+impl OutputFiles {
+    fn open(output_dir: &str, mode: OpenMode) -> Result<Self> {
+        let open = |csv_type: CsvType| {
+            open_csv(
+                output_dir,
+                &csv_type.merged_file_name(),
+                csv_type.header(),
+                mode,
+            )
+        };
+        let entity = |files, names| EntityFiles::open(output_dir, files, names, mode);
+        Ok(Self {
+            output_dir: output_dir.to_string(),
+            nodes: open(CsvType::Nodes)?,
+            edges: open(CsvType::Edges)?,
+            categories: entity(
+                (CsvType::Categories, CsvType::ArticleCategories),
+                ("Category", "HAS_CATEGORY"),
+            )?,
+            images: entity(
+                (CsvType::ImageNodes, CsvType::ArticleImages),
+                ("Image", "HAS_IMAGE"),
+            )?,
+            external_links: entity(
+                (CsvType::ExternalLinkNodes, CsvType::ArticleExternalLinks),
+                ("ExternalLink", "HAS_LINK"),
+            )?,
+        })
     }
 
-    /// Call right after `flush`.
-    fn lengths(&self, output_dir: &str) -> Result<Vec<(String, u64)>> {
-        self.all()
+    /// Also counts the article
+    fn append(&mut self, rows: &ArticleRows, stats: &ExtractionStats) -> Result<()> {
+        let mut id_buf = itoa::Buffer::new();
+        let id_str = id_buf.format(rows.id);
+        self.nodes
+            .write_record([id_str, rows.title.as_str(), "Page"])?;
+        let mut end_buf = itoa::Buffer::new();
+        for (end_id, edge_type) in &rows.edges {
+            self.edges
+                .write_record([id_str, end_buf.format(*end_id), edge_type.as_str()])?;
+        }
+        let new = NewNames {
+            categories: self.categories.write(id_str, &rows.categories)?,
+            images: self.images.write(id_str, &rows.images)?,
+            external_links: self.external_links.write(id_str, &rows.external_links)?,
+        };
+        count_article(stats, rows, new);
+        Ok(())
+    }
+
+    /// Write error held back by a buffer - it surfaces here
+    fn flush(&mut self) -> Result<()> {
+        self.nodes.flush().context("Failed to write to nodes.csv")?;
+        self.edges.flush().context("Failed to write to edges.csv")?;
+        self.categories.flush()?;
+        self.images.flush()?;
+        self.external_links.flush()
+    }
+
+    /// Call right after `flush`
+    fn lengths(&self) -> Result<Vec<(String, u64)>> {
+        CsvType::ALL
             .iter()
-            .flat_map(|w| w.file_names.iter())
-            .map(|name| {
-                let path = Path::new(output_dir).join(name);
+            .map(|csv_type| {
+                let name = csv_type.merged_file_name();
+                let path = Path::new(&self.output_dir).join(&name);
                 let len = fs::metadata(&path)
                     .with_context(|| format!("Failed to stat {}", path.display()))?
                     .len();
-                Ok((name.clone(), len))
+                Ok((name, len))
             })
             .collect()
     }
+}
+
+/// What the writer does afte ra chunk's rows are on disk
+#[derive(Clone, Copy)]
+enum AfterChunk {
+    Checkpoint { point: ResumePoint, pages_read: u64 },
+    NoCheckpoint,
+}
+
+/// A chunk whose blobs are written and whose rows are waiting for the writer
+struct ProcessedChunk {
+    rows: Vec<ArticleRows>,
+    blobs_written: u64,
+    after: AfterChunk,
+}
+
+fn write_chunk(
+    files: &mut OutputFiles,
+    chunk: ProcessedChunk,
+    checkpoint_mgr: Option<&CheckpointManager>,
+    stats: &ExtractionStats,
+) -> Result<()> {
+    for rows in &chunk.rows {
+        files.append(rows, stats)?;
+    }
+    stats.add_blobs(chunk.blobs_written);
+    files.flush()?;
+    if let (Some(mgr), AfterChunk::Checkpoint { point, pages_read }) = (checkpoint_mgr, chunk.after)
+    {
+        mgr.save(point, pages_read, files.lengths()?, stats)?;
+    }
+    Ok(())
 }
 
 /// Drops rows written after the checkpoint, including a half-written one.
@@ -192,17 +272,16 @@ fn truncate_to_checkpoint(output_dir: &str, csv_lengths: &[(String, u64)]) -> Re
 }
 
 /// Names already in a node CSV, so a resumed run does not repeat them.
-fn seen_names_in(output_dir: &str, csv_type: CsvType, csv_shards: u32) -> Result<DashSet<String>> {
-    let seen = DashSet::new();
-    for name in csv_type.file_names(csv_shards) {
-        let path = Path::new(output_dir).join(&name);
-        let mut reader = csv::Reader::from_path(&path)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
-        for record in reader.records() {
-            let record = record.with_context(|| format!("Malformed row in {name}"))?;
-            if let Some(id) = record.get(0) {
-                seen.insert(id.to_string());
-            }
+fn seen_names_in(output_dir: &str, csv_type: CsvType) -> Result<FxHashSet<String>> {
+    let name = csv_type.merged_file_name();
+    let path = Path::new(output_dir).join(&name);
+    let mut reader = csv::Reader::from_path(&path)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    let mut seen = FxHashSet::default();
+    for record in reader.records() {
+        let record = record.with_context(|| format!("Malformed row in {name}"))?;
+        if let Some(id) = record.get(0) {
+            seen.insert(id.to_string());
         }
     }
     Ok(seen)
@@ -257,45 +336,108 @@ fn write_article_blob(output_dir: &str, shard_count: u32, blob: &ArticleBlob) ->
 }
 
 /// Everything one article adds to the CSVs, worked out without touching any file.
-/// Names are deduped within the article; whether its a new name to the whole run is
-/// up to the writer
+/// Names are deduped within the article; the writer decides whether one is new to the run.
 struct ArticleRows {
-
+    id: u32,
+    title: String,
+    edges: Vec<(u32, EdgeType)>,
+    invalid_links: u64,
+    categories: Vec<String>,
+    images: Vec<String>,
+    external_links: Vec<String>,
+    infoboxes: u64,
 }
 
-/// A deduplicated entity kind: category, image or external link.
-struct EntityOutput<'a> {
-    nodes: &'a ShardedCsvWriter,
-    relationships: &'a ShardedCsvWriter,
-    seen: &'a DashSet<String>,
-    label: &'static str,
-    rel_type: &'static str,
-}
-
-impl EntityOutput<'_> {
-    /// Node rows for new names, relationship rows for all. Returns the new count.
-    fn write(&self, page_id: u32, id_str: &str, names: &[Cow<'_, str>]) -> Result<u64> {
-        // Only the thread whose insert succeeds writes the node row.
-        let new_names: Vec<&str> = names
-            .iter()
-            .map(|n| n.as_ref())
-            .filter(|n| !self.seen.contains(*n) && self.seen.insert((*n).to_owned()))
-            .collect();
-
-        if !new_names.is_empty() {
-            let mut writer = self.nodes.shard_for(page_id)?;
-            for name in &new_names {
-                writer.write_record([*name, *name, self.label])?;
-            }
+impl ArticleRows {
+    /// For a page with no `<text>`
+    fn node_only(id: u32, title: String) -> Self {
+        Self {
+            id,
+            title,
+            edges: Vec::new(),
+            invalid_links: 0,
+            categories: Vec::new(),
+            images: Vec::new(),
+            external_links: Vec::new(),
+            infoboxes: 0,
         }
-
-        let mut writer = self.relationships.shard_for(page_id)?;
-        for name in names {
-            writer.write_record([id_str, name.as_ref(), self.rel_type])?;
-        }
-
-        Ok(new_names.len() as u64)
     }
+}
+
+enum Content {
+    Blob(ArticleBlob),
+    NoText,
+}
+
+struct ExtractedArticle {
+    rows: ArticleRows,
+    content: Content,
+}
+
+fn owned(names: Vec<Cow<'_, str>>) -> Vec<String> {
+    names.into_iter().map(Cow::into_owned).collect()
+}
+
+/// Writes nothing. The caller passes only `PageType::Article` pages.
+fn extract_article(page: WikiPage, index: &WikiIndex) -> ExtractedArticle {
+    let Some(text) = page.text else {
+        return ExtractedArticle {
+            rows: ArticleRows::node_only(page.id, page.title),
+            content: Content::NoText,
+        };
+    };
+    let (edges, invalid_links) =
+        process_article_edges(&text, index, content::see_also_section_range(&text));
+    let categories = owned(content::extract_categories(&text));
+    let infoboxes = infobox::extract_infoboxes(&text);
+    let rows = ArticleRows {
+        id: page.id,
+        title: page.title.clone(),
+        edges,
+        invalid_links,
+        categories: categories.clone(),
+        images: owned(content::extract_images(&text)),
+        external_links: owned(content::extract_external_links(&text)),
+        infoboxes: infoboxes.len() as u64,
+    };
+    let blob = ArticleBlob {
+        id: page.id,
+        title: page.title,
+        abstract_text: content::extract_abstract(&text),
+        categories,
+        infoboxes,
+        sections: content::extract_sections(&text),
+        timestamp: page.timestamp,
+        is_disambiguation: content::is_disambiguation(&text),
+    };
+    ExtractedArticle {
+        rows,
+        content: Content::Blob(blob),
+    }
+}
+
+/// How many of an article's names were new to the run
+struct NewNames {
+    categories: u64,
+    images: u64,
+    external_links: u64,
+}
+
+fn count_article(stats: &ExtractionStats, rows: &ArticleRows, new: NewNames) {
+    let see_also = rows
+        .edges
+        .iter()
+        .filter(|(_, edge_type)| *edge_type == EdgeType::SeeAlso)
+        .count() as u64;
+    stats.inc_articles();
+    stats.add_edges(rows.edges.len() as u64 - see_also);
+    stats.add_see_also_edges(see_also);
+    stats.add_invalid_links(rows.invalid_links);
+    stats.add_categories(new.categories);
+    stats.add_category_edges(rows.categories.len() as u64);
+    stats.add_images(new.images);
+    stats.add_external_links(new.external_links);
+    stats.add_infoboxes(rows.infoboxes);
 }
 
 struct Extractor<'a> {
@@ -303,116 +445,34 @@ struct Extractor<'a> {
     output_dir: &'a str,
     shard_count: u32,
     dry_run: bool,
-    csv: CsvOutputs,
-    seen_categories: DashSet<String>,
-    seen_images: DashSet<String>,
-    seen_external_links: DashSet<String>,
-    stats: &'a ExtractionStats,
 }
 
 impl Extractor<'_> {
-    fn categories(&self) -> EntityOutput<'_> {
-        EntityOutput {
-            nodes: &self.csv.categories,
-            relationships: &self.csv.article_categories,
-            seen: &self.seen_categories,
-            label: "Category",
-            rel_type: "HAS_CATEGORY",
-        }
-    }
-
-    fn images(&self) -> EntityOutput<'_> {
-        EntityOutput {
-            nodes: &self.csv.image_nodes,
-            relationships: &self.csv.article_images,
-            seen: &self.seen_images,
-            label: "Image",
-            rel_type: "HAS_IMAGE",
-        }
-    }
-
-    fn external_links(&self) -> EntityOutput<'_> {
-        EntityOutput {
-            nodes: &self.csv.external_link_nodes,
-            relationships: &self.csv.article_external_links,
-            seen: &self.seen_external_links,
-            label: "ExternalLink",
-            rel_type: "HAS_LINK",
-        }
-    }
-
-    /// Non-articles produce nothing.
-    fn process_page(&self, page: WikiPage) -> Result<()> {
-        if page.page_type != PageType::Article {
-            return Ok(());
-        }
-
-        let mut itoa_buf = itoa::Buffer::new();
-        let id_str = itoa_buf.format(page.id);
-        self.stats.inc_articles();
-        self.csv
-            .nodes
-            .shard_for(page.id)?
-            .write_record([id_str, &page.title, "Page"])?;
-
-        let Some(text) = &page.text else {
-            return Ok(());
-        };
-
-        let (edges, invalid_count) =
-            process_article_edges(text, self.index, content::see_also_section_range(text));
-        let see_also_count = edges
-            .iter()
-            .filter(|(_, t)| *t == EdgeType::SeeAlso)
-            .count() as u64;
-        self.stats.add_edges(edges.len() as u64 - see_also_count);
-        self.stats.add_see_also_edges(see_also_count);
-        self.stats.add_invalid_links(invalid_count);
-        if !edges.is_empty() {
-            let mut end_buf = itoa::Buffer::new();
-            let mut writer = self.csv.edges.shard_for(page.id)?;
-            for (end_id, edge_type) in &edges {
-                writer.write_record([id_str, end_buf.format(*end_id), edge_type.as_str()])?;
+    /// Returns the rows and whether a blob was written
+    fn process_article(&self, page: WikiPage) -> Result<(ArticleRows, bool)> {
+        let article = extract_article(page, self.index);
+        let wrote_blob = match &article.content {
+            Content::Blob(blob) if !self.dry_run => {
+                write_article_blob(self.output_dir, self.shard_count, blob)?;
+                true
             }
-        }
-
-        let categories = content::extract_categories(text);
-        let new_categories = self.categories().write(page.id, id_str, &categories)?;
-        self.stats.add_categories(new_categories);
-        self.stats.add_category_edges(categories.len() as u64);
-
-        let images = content::extract_images(text);
-        self.stats
-            .add_images(self.images().write(page.id, id_str, &images)?);
-
-        let links = content::extract_external_links(text);
-        self.stats
-            .add_external_links(self.external_links().write(page.id, id_str, &links)?);
-
-        let infoboxes = infobox::extract_infoboxes(text);
-        self.stats.add_infoboxes(infoboxes.len() as u64);
-
-        if !self.dry_run {
-            let blob = ArticleBlob {
-                id: page.id,
-                abstract_text: content::extract_abstract(text),
-                categories: categories.into_iter().map(Cow::into_owned).collect(),
-                infoboxes,
-                sections: content::extract_sections(text),
-                is_disambiguation: content::is_disambiguation(text),
-                title: page.title,
-                timestamp: page.timestamp,
-            };
-            write_article_blob(self.output_dir, self.shard_count, &blob)?;
-            self.stats.inc_blobs();
-        }
-        Ok(())
+            Content::Blob(_) | Content::NoText => false,
+        };
+        Ok((article.rows, wrote_blob))
     }
 
-    fn process_chunk(&self, pages: Vec<WikiPage>) -> Result<()> {
-        pages
+    fn process_chunk(&self, pages: Vec<WikiPage>, after: AfterChunk) -> Result<ProcessedChunk> {
+        let articles: Vec<(ArticleRows, bool)> = pages
             .into_par_iter()
-            .try_for_each(|page| self.process_page(page))
+            .filter(|page| page.page_type == PageType::Article)
+            .map(|page| self.process_article(page))
+            .collect::<Result<_>>()?;
+        let blobs_written = articles.iter().filter(|(_, wrote)| *wrote).count() as u64;
+        Ok(ProcessedChunk {
+            rows: articles.into_iter().map(|(rows, _)| rows).collect(),
+            blobs_written,
+            after,
+        })
     }
 }
 
@@ -544,7 +604,6 @@ pub struct ExtractionConfig<'a> {
     pub output_dir: &'a str,
     pub index: &'a WikiIndex,
     pub shard_count: u32,
-    pub csv_shards: u32,
     pub limit: Option<u64>,
     pub dry_run: bool,
     pub chunk_pages: u32,
@@ -567,15 +626,31 @@ pub fn run_extraction(config: &ExtractionConfig) -> Result<ExtractionStats> {
     Ok(stats.snapshot())
 }
 
+fn after_chunk(limit_reached: bool, point: ResumePoint, pages_read: u64) -> AfterChunk {
+    if limit_reached {
+        AfterChunk::NoCheckpoint
+    } else {
+        AfterChunk::Checkpoint { point, pages_read }
+    }
+}
+
+fn report_progress(progress: &ProgressBar, stats: &ExtractionStats) {
+    progress.set_message(format!(
+        "Extracting: {} articles, {} edges, {} blobs",
+        stats.articles(),
+        stats.edges(),
+        stats.blobs()
+    ));
+}
+
 /// Checks `cancel` between chunks.
 pub fn run_extraction_with_stats(
     config: &ExtractionConfig,
     stats: Arc<ExtractionStats>,
     cancel: Arc<AtomicBool>,
-    hide_progress: bool,
+    hid_progress: bool,
 ) -> Result<ExtractionEnd> {
     let output_dir = config.output_dir;
-    ensure!(config.csv_shards >= 1, "--csv-shards must be at least 1");
     ensure!(config.shard_count >= 1, "--shard-count must be at least 1");
 
     let resume = config.resume_from;
@@ -594,32 +669,24 @@ pub fn run_extraction_with_stats(
         (false, Some(_)) => OpenMode::Resume,
     };
     if mode == OpenMode::DryRun {
-        info!("Dry run mode - no files will be written");
+        info!("Dry run mode - no files will be written")
     } else {
         prepare_output_dir(output_dir, config.shard_count)?;
     }
     if mode == OpenMode::Fresh {
-        remove_stale_csvs(output_dir, config.csv_shards)?;
+        remove_stale_analytics(output_dir)?;
     }
     if let Some(cp) = resume {
         truncate_to_checkpoint(output_dir, &cp.csv_lengths)?;
     }
 
-    let seen = |csv_type| match mode {
-        OpenMode::Resume => seen_names_in(output_dir, csv_type, config.csv_shards),
-        _ => Ok(DashSet::new()),
-    };
     let extractor = Extractor {
         index: config.index,
         output_dir,
         shard_count: config.shard_count,
         dry_run: config.dry_run,
-        csv: CsvOutputs::open(output_dir, config.csv_shards, mode)?,
-        seen_categories: seen(CsvType::Categories)?,
-        seen_images: seen(CsvType::ImageNodes)?,
-        seen_external_links: seen(CsvType::ExternalLinkNodes)?,
-        stats: &stats,
     };
+    let mut files = OutputFiles::open(output_dir, mode)?;
 
     info!("Starting extraction from: {}", config.input_path);
     if let Some(ranges) = config.multistream_ranges {
@@ -635,7 +702,7 @@ pub fn run_extraction_with_stats(
     )?;
     let chunk_pages = config.chunk_pages.max(1) as usize;
     let mut pages_read = resume.map_or(0, |cp| cp.pages_read);
-    let progress = progress_bar(hide_progress);
+    let progress = progress_bar(hid_progress);
 
     let mut chunk = source.next_chunk(chunk_pages)?;
     let end = loop {
@@ -647,37 +714,24 @@ pub fn run_extraction_with_stats(
         }
         let limit_reached = apply_limit(&mut pages, config.limit, pages_read);
         pages_read += pages.len() as u64;
-        let done_point = source.position();
+        let after = after_chunk(limit_reached, source.position(), pages_read);
 
-        // Read the next chunk while this one is processed.
+        // Read the next chunk while current is processed
         let (next, processed) = if limit_reached {
-            (Ok(None), extractor.process_chunk(pages))
+            (Ok(None), extractor.process_chunk(pages, after))
         } else {
             rayon::join(
                 || source.next_chunk(chunk_pages),
-                || extractor.process_chunk(pages),
+                || extractor.process_chunk(pages, after),
             )
         };
-        processed?;
-        extractor.csv.flush()?;
-        // The source read past pages --limit dropped, so no checkpoint here.
-        if let Some(mgr) = config.checkpoint_mgr
-            && !limit_reached
-        {
-            let lengths = extractor.csv.lengths(output_dir)?;
-            mgr.save(done_point, pages_read, lengths, &stats)?;
-        }
-        progress.set_message(format!(
-            "Extracting: {} articles, {} edges, {} blobs",
-            stats.articles(),
-            stats.edges(),
-            stats.blobs()
-        ));
+        write_chunk(&mut files, processed?, config.checkpoint_mgr, &stats)?;
+        report_progress(&progress, &stats);
         chunk = next?;
     };
 
     progress.finish_and_clear();
-    extractor.csv.flush()?;
+    files.flush()?;
     if end == ExtractionEnd::Completed {
         source.finish()?;
     }
@@ -713,14 +767,10 @@ fn prepare_output_dir(output_dir: &str, shard_count: u32) -> Result<()> {
     Ok(())
 }
 
-/// Otherwise a later merge could read an old `nodes.csv` next to new shards.
-fn remove_stale_csvs(output_dir: &str, csv_shards: u32) -> Result<()> {
-    let analytics = Path::new(output_dir).join(crate::analytics::ANALYTICS_FILE);
-    let stale = crate::csv_util::stale_csv_files(output_dir, csv_shards)?
-        .into_iter()
-        .chain(analytics.exists().then_some(analytics));
-    for path in stale {
-        info!(path = %path.display(), "Removing CSV from an earlier run");
+fn remove_stale_analytics(output_dir: &str) -> Result<()> {
+    let path = Path::new(output_dir).join(crate::analytics::ANALYTICS_FILE);
+    if path.exists() {
+        info!(path = %path.display(), "Removing analytics.csv from an earlier run");
         fs::remove_file(&path)
             .with_context(|| format!("Failed to remove stale {}", path.display()))?;
     }
@@ -749,7 +799,6 @@ pub struct ExtractJob {
     pub input: String,
     pub output: String,
     pub shard_count: u32,
-    pub csv_shards: u32,
     pub limit: Option<u64>,
     pub dry_run: bool,
     pub resume: bool,
@@ -774,7 +823,6 @@ pub fn run_extract_job(
     cancel: Arc<AtomicBool>,
     hide_progress: bool,
 ) -> Result<ExtractReport> {
-    ensure!(job.csv_shards >= 1, "--csv-shards must be at least 1");
     ensure!(job.shard_count >= 1, "--shard-count must be at least 1");
 
     if job.clean && Path::new(&job.output).exists() {
@@ -802,13 +850,7 @@ pub fn run_extract_job(
     let indexing_secs = start_indexing.elapsed().as_secs_f64();
     info!(duration_secs = indexing_secs, "Indexing complete");
 
-    let identity = RunIdentity::of(
-        &job.input,
-        &job.output,
-        job.shard_count,
-        job.csv_shards,
-        ranges.is_some(),
-    )?;
+    let identity = RunIdentity::of(&job.input, &job.output, job.shard_count, ranges.is_some())?;
     let checkpoint_mgr = (!job.dry_run).then(|| CheckpointManager::new(identity.clone()));
     let checkpoint = if job.resume && !job.clean {
         let found = checkpoint::load_if_valid(&identity)?;
@@ -834,7 +876,6 @@ pub fn run_extract_job(
         output_dir: &job.output,
         index: &index,
         shard_count: job.shard_count,
-        csv_shards: job.csv_shards,
         limit: job.limit,
         dry_run: job.dry_run,
         chunk_pages: job.checkpoint_interval,
@@ -1049,5 +1090,35 @@ mod tests {
         let out = dir.path().to_str().unwrap();
         fs::write(dir.path().join("nodes.csv"), "head").unwrap();
         assert!(truncate_to_checkpoint(out, &[("nodes.csv".to_string(), 12)]).is_err());
+    }
+
+    #[test]
+    fn extract_article_works_out_rows_and_blob() {
+        let page = WikiPage {
+            text: Some(
+                "[[rust]][[Nowhere]][[Category:Crabs]][Category:Crabs]]
+                 [[File:Ferris.png|thumb]] [https://rustacean.net site]"
+                    .to_string(),
+            ),
+            ..page(9)
+        };
+        let article = extract_article(page, &edges_index());
+        assert_eq!(article.rows.edges, vec![(1, EdgeType::LinksTo)]);
+        assert_eq!(article.rows.invalid_links, 1);
+        assert_eq!(article.rows.categories, vec!["Crabs"]);
+        assert_eq!(article.rows.images, vec!["Ferris.png"]);
+        assert_eq!(article.rows.external_links, vec!["https://rustacean.net"]);
+        match article.content {
+            Content::Blob(blob) => assert_eq!(blob.title, "P9"),
+            Content::NoText => panic!("a page with text gets a blob"),
+        }
+    }
+
+    #[test]
+    fn an_article_without_text_is_a_node_and_no_blob() {
+        let article = extract_article(page(5), &edges_index());
+        assert_eq!(article.rows.title, "P5");
+        assert!(article.rows.edges.is_empty());
+        assert!(matches!(article.content, Content::NoText));
     }
 }

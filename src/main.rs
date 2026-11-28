@@ -79,10 +79,6 @@ struct ExtractArgs {
     #[arg(long, default_value_t = dedalus::config::SHARD_COUNT, value_parser = at_least_one)]
     shard_count: u32,
 
-    /// Number of CSV output shards for parallel extraction (1 = single file)
-    #[arg(long, default_value_t = dedalus::config::DEFAULT_CSV_SHARDS, value_parser = at_least_one)]
-    csv_shards: u32,
-
     /// Read only this many pages from the start of the dump (for testing)
     #[arg(long)]
     limit: Option<u64>,
@@ -167,10 +163,6 @@ struct PipelineArgs {
     #[arg(long, default_value_t = dedalus::config::SHARD_COUNT, value_parser = at_least_one)]
     shard_count: u32,
 
-    /// Number of CSV output shards for parallel extraction (1 = single file)
-    #[arg(long, default_value_t = dedalus::config::DEFAULT_CSV_SHARDS, value_parser = at_least_one)]
-    csv_shards: u32,
-
     /// Read only this many pages from the start of the dump (for testing)
     #[arg(long)]
     limit: Option<u64>,
@@ -202,10 +194,6 @@ struct PipelineArgs {
     /// DuckDB database file, replaced on every run (relative paths are inside the output directory)
     #[arg(long, default_value = dedalus::load::DEFAULT_DB_FILE)]
     db_path: String,
-
-    /// Don't archive sharded CSVs after merging
-    #[arg(long)]
-    no_archive: bool,
 
     /// Path to multistream index file (.txt.bz2) for parallel parsing
     #[arg(long)]
@@ -261,7 +249,6 @@ fn run_extract(args: ExtractArgs) -> Result<()> {
         input: args.input,
         output: args.output,
         shard_count: args.shard_count,
-        csv_shards: args.csv_shards,
         limit: args.limit,
         dry_run: args.dry_run,
         resume: args.resume,
@@ -384,7 +371,6 @@ fn run_pipeline(args: PipelineArgs) -> Result<()> {
         input: args.input.clone(),
         output: args.output.clone(),
         shard_count: args.shard_count,
-        csv_shards: args.csv_shards,
         limit: args.limit,
         dry_run: false,
         resume: args.resume,
@@ -398,13 +384,6 @@ fn run_pipeline(args: PipelineArgs) -> Result<()> {
     step += 1;
     if args.csv_shards > 1 {
         println!();
-        println!(
-            "==> Step {step}/{step_count}: Merging {} CSV shards...",
-            args.csv_shards
-        );
-        dedalus::merge::merge_csv_shards(&args.output, args.csv_shards)
-            .context("Merge step failed")?;
-
         if !args.no_archive {
             println!("==> Archiving sharded CSV files...");
             dedalus::merge::archive_shards(&args.output).context("Shard archiving failed")?;
