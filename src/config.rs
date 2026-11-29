@@ -14,7 +14,7 @@ pub const PROGRESS_INTERVAL: u32 = 1000;
 pub const CACHE_VERSION: u32 = 5;
 
 /// Bump when the format changes (5: postcard replaces bincode, 6: no CSV shard count).
-pub const CHECKPOINT_VERSION: u32 = 6;
+pub const CHECKPOINT_VERSION: u32 = 7;
 
 /// Pages per extraction chunk; a checkpoint is saved after each.
 pub const CHECKPOINT_INTERVAL: u32 = 10_000;

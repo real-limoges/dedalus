@@ -5,12 +5,12 @@
 
 use crate::cache;
 use crate::checkpoint::{self, Checkpoint, CheckpointManager, ResumePoint, RunIdentity};
-use crate::config::{CSV_WRITER_BUF_SIZE, PAGES_PER_STREAM};
+use crate::config::{CSV_READER_BUF_SIZE, PAGES_PER_STREAM};
 use crate::content;
 use crate::csv_util::CsvType;
 use crate::index::WikiIndex;
 use crate::infobox;
-use crate::models::{ArticleBlob, EdgeType, PageType, WikiPage};
+use crate::models::{ArticleBlob, CONTENT_FILE, EdgeType, PageType, WikiPage};
 use crate::multistream::{self, StreamRange};
 use crate::parser::WikiReader;
 use crate::stats::ExtractionStats;
@@ -26,7 +26,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 // -- CSV output --------------------------------------------------------------
 
@@ -40,6 +40,23 @@ enum OpenMode {
     Resume,
 }
 
+fn open_sink(path: &Path, mode: OpenMode) -> Result<Box<dyn Write + Send>> {
+    let file = match mode {
+        OpenMode::DryRun => return Ok(Box::new(std::io::sink())),
+        OpenMode::Fresh => {
+            File::create(path).with_context(|| format!("Failed to create {}", path.display()))?
+        }
+        OpenMode::Resume => OpenOptions::new()
+            .append(true)
+            .open(path)
+            .with_context(|| format!("Failed to open {} for append", path.display()))?,
+    };
+    Ok(Box::new(BufWriter::with_capacity(
+        CSV_READER_BUF_SIZE,
+        file,
+    )))
+}
+
 /// A fresh file starts with its header; a resumed one is appended to as it stands.
 fn open_csv(
     output_dir: &str,
@@ -47,22 +64,7 @@ fn open_csv(
     header: [&str; 3],
     mode: OpenMode,
 ) -> Result<CsvRowWriter> {
-    let path = Path::new(output_dir).join(file_name);
-    let sink: Box<dyn Write + Send> = match mode {
-        OpenMode::DryRun => Box::new(std::io::sink()),
-        OpenMode::Fresh => {
-            let file = File::create(&path)
-                .with_context(|| format!("Failed to create {}", path.display()))?;
-            Box::new(BufWriter::with_capacity(CSV_WRITER_BUF_SIZE, file))
-        }
-        OpenMode::Resume => {
-            let file = OpenOptions::new()
-                .append(true)
-                .open(&path)
-                .with_context(|| format!("Failed to open {} for append", path.display()))?;
-            Box::new(BufWriter::with_capacity(CSV_WRITER_BUF_SIZE, file))
-        }
-    };
+    let sink = open_sink(&Path::new(output_dir).join(file_name), mode)?;
     let mut writer = csv::WriterBuilder::new()
         .has_headers(false)
         .from_writer(sink);
@@ -72,6 +74,15 @@ fn open_csv(
             .with_context(|| format!("Failed to write header of {file_name}"))?;
     }
     Ok(writer)
+}
+
+/// In the order checkpoints record them
+fn output_file_names() -> Vec<String> {
+    CsvType::ALL
+        .iter()
+        .map(|csv_type| csv_type.file_name())
+        .chain([CONTENT_FILE.to_string()])
+        .collect()
 }
 
 struct EntityFiles {
@@ -136,6 +147,7 @@ struct OutputFiles {
     categories: EntityFiles,
     images: EntityFiles,
     external_links: EntityFiles,
+    content: Box<dyn Write + Send>,
 }
 
 impl OutputFiles {
@@ -160,11 +172,13 @@ impl OutputFiles {
                 (CsvType::ExternalLinkNodes, CsvType::ArticleExternalLinks),
                 ("ExternalLink", "HAS_LINK"),
             )?,
+            content: open_sink(&Path::new(output_dir).join(CONTENT_FILE), mode)?,
         })
     }
 
     /// Also counts the article
-    fn append(&mut self, rows: &ArticleRows, stats: &ExtractionStats) -> Result<()> {
+    fn append(&mut self, article: &ProcessedArticle, stats: &ExtractionStats) -> Result<()> {
+        let rows = &article.rows;
         let mut id_buf = itoa::Buffer::new();
         let id_str = id_buf.format(rows.id);
         self.nodes
@@ -179,6 +193,14 @@ impl OutputFiles {
             images: self.images.write(id_str, &rows.images)?,
             external_links: self.external_links.write(id_str, &rows.external_links)?,
         };
+        match &article.content {
+            ContentLine::Json(line) => {
+                self.content.write_all(line)?;
+                self.content.write_all(b"\n")?;
+                stats.add_blobs(1);
+            }
+            ContentLine::NoText => {}
+        }
         count_article(stats, rows, new);
         Ok(())
     }
@@ -189,15 +211,17 @@ impl OutputFiles {
         self.edges.flush().context("Failed to write to edges.csv")?;
         self.categories.flush()?;
         self.images.flush()?;
-        self.external_links.flush()
+        self.external_links.flush()?;
+        self.content
+            .flush()
+            .with_context(|| format!("Failed to write {CONTENT_FILE}"))
     }
 
     /// Call right after `flush`
     fn lengths(&self) -> Result<Vec<(String, u64)>> {
-        CsvType::ALL
-            .iter()
-            .map(|csv_type| {
-                let name = csv_type.file_name();
+        output_file_names()
+            .into_iter()
+            .map(|name| {
                 let path = Path::new(&self.output_dir).join(&name);
                 let len = fs::metadata(&path)
                     .with_context(|| format!("Failed to stat {}", path.display()))?
@@ -217,8 +241,7 @@ enum AfterChunk {
 
 /// A chunk whose blobs are written and whose rows are waiting for the writer
 struct ProcessedChunk {
-    rows: Vec<ArticleRows>,
-    blobs_written: u64,
+    articles: Vec<ProcessedArticle>,
     after: AfterChunk,
 }
 
@@ -320,7 +343,6 @@ fn write_article_blob(output_dir: &str, shard_count: u32, blob: &ArticleBlob) ->
     writer
         .flush()
         .with_context(|| format!("Failed to write {blob_path}"))?;
-    debug!(id = blob.id, "Wrote blob");
     Ok(())
 }
 
@@ -361,6 +383,17 @@ enum Content {
 struct ExtractedArticle {
     rows: ArticleRows,
     content: Content,
+}
+
+/// One line of `content.jsonl`, but without the newline
+enum ContentLine {
+    Json(Vec<u8>),
+    NoText,
+}
+
+struct ProcessedArticle {
+    rows: ArticleRows,
+    content: ContentLine,
 }
 
 fn owned(names: Vec<Cow<'_, str>>) -> Vec<String> {
@@ -429,40 +462,33 @@ fn count_article(stats: &ExtractionStats, rows: &ArticleRows, new: NewNames) {
     stats.add_infoboxes(rows.infoboxes);
 }
 
-struct Extractor<'a> {
-    index: &'a WikiIndex,
-    output_dir: &'a str,
-    shard_count: u32,
-    dry_run: bool,
+fn process_article(page: WikiPage, index: &WikiIndex) -> Result<ProcessedArticle> {
+    let ExtractedArticle { rows, content } = extract_article(page, index);
+    let line = match content {
+        Content::Blob(blob) => ContentLine::Json(
+            serde_json::to_vec(&blob)
+                .with_context(|| format!("Failed to serialize the blogb of page {}", blob.id))?,
+        ),
+        Content::NoText => ContentLine::NoText,
+    };
+    Ok(ProcessedArticle {
+        rows,
+        content: line,
+    })
 }
 
-impl Extractor<'_> {
-    /// Returns the rows and whether a blob was written
-    fn process_article(&self, page: WikiPage) -> Result<(ArticleRows, bool)> {
-        let article = extract_article(page, self.index);
-        let wrote_blob = match &article.content {
-            Content::Blob(blob) if !self.dry_run => {
-                write_article_blob(self.output_dir, self.shard_count, blob)?;
-                true
-            }
-            Content::Blob(_) | Content::NoText => false,
-        };
-        Ok((article.rows, wrote_blob))
-    }
-
-    fn process_chunk(&self, pages: Vec<WikiPage>, after: AfterChunk) -> Result<ProcessedChunk> {
-        let articles: Vec<(ArticleRows, bool)> = pages
-            .into_par_iter()
-            .filter(|page| page.page_type == PageType::Article)
-            .map(|page| self.process_article(page))
-            .collect::<Result<_>>()?;
-        let blobs_written = articles.iter().filter(|(_, wrote)| *wrote).count() as u64;
-        Ok(ProcessedChunk {
-            rows: articles.into_iter().map(|(rows, _)| rows).collect(),
-            blobs_written,
-            after,
-        })
-    }
+/// In dump order; non-articles produce nothing
+fn process_chunk(
+    pages: Vec<WikiPage>,
+    index: &WikiIndex,
+    after: AfterChunk,
+) -> Result<ProcessedChunk> {
+    let articles = pages
+        .into_par_iter()
+        .filter(|page| page.page_type == PageType::Article)
+        .map(|page| process_article(page, index))
+        .collect::<Result<_>>()?;
+    Ok(ProcessedChunk { articles, after })
 }
 
 // -- Reading the dump in chunks ----------------------------------------------
@@ -666,15 +692,9 @@ pub fn run_extraction_with_stats(
         remove_stale_analytics(output_dir)?;
     }
     if let Some(cp) = resume {
-        truncate_to_checkpoint(output_dir, &cp.csv_lengths)?;
+        truncate_to_checkpoint(output_dir, &cp.file_lengths)?;
     }
 
-    let extractor = Extractor {
-        index: config.index,
-        output_dir,
-        shard_count: config.shard_count,
-        dry_run: config.dry_run,
-    };
     let mut files = OutputFiles::open(output_dir, mode)?;
 
     info!("Starting extraction from: {}", config.input_path);
@@ -1065,7 +1085,7 @@ mod tests {
         let out = dir.path().to_str().unwrap();
         fs::write(dir.path().join("nodes.csv"), "header\nrow1\nrow2 partial").unwrap();
 
-        truncate_to_checkpoint(out, &[("nodes.csv".to_string(), 12)]).unwrap();
+        truncate_to_checkpoint(output_dir, &cp.file_lengths)?;
 
         assert_eq!(
             fs::read_to_string(dir.path().join("nodes.csv")).unwrap(),

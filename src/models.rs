@@ -59,6 +59,9 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// One `ArticleBlob` as JSON per line (in dump order)
+pub const CONTENT_FILE: &str = "content.jsonl";
+
 /// One article's JSON blob; empty fields are left out.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ArticleBlob {

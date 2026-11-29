@@ -77,7 +77,7 @@ pub struct Checkpoint {
     pub resume_point: ResumePoint,
     /// Counted from the start of the dump, for `--limit`.
     pub pages_read: u64,
-    pub csv_lengths: Vec<(String, u64)>,
+    pub file_lengths: Vec<(String, u64)>,
     pub stats: CheckpointStats,
 }
 
@@ -163,7 +163,7 @@ impl CheckpointManager {
         &self,
         resume_point: ResumePoint,
         pages_read: u64,
-        csv_lengths: Vec<(String, u64)>,
+        file_lengths: Vec<(String, u64)>,
         stats: &ExtractionStats,
     ) -> Result<()> {
         let checkpoint = Checkpoint {
@@ -171,7 +171,7 @@ impl CheckpointManager {
             identity: self.identity.clone(),
             resume_point,
             pages_read,
-            csv_lengths,
+            file_lengths,
             stats: stats.to_checkpoint(),
         };
 
@@ -248,7 +248,7 @@ mod tests {
         let loaded = load_if_valid(&id).unwrap().unwrap();
         assert_eq!(loaded.resume_point, ResumePoint::AfterPages(42));
         assert_eq!(loaded.pages_read, 42);
-        assert_eq!(loaded.csv_lengths, vec![("nodes.csv".to_string(), 100)]);
+        assert_eq!(loaded.file_lengths, vec![("nodes.csv".to_string(), 100)]);
         assert_eq!(loaded.stats.articles_processed, 2);
         assert_eq!(loaded.stats.edges_extracted, 10);
     }
