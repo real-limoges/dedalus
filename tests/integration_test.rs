@@ -316,18 +316,16 @@ fn extraction_writes_json_blobs() {
 
     assert!(stats.blobs() >= 1);
 
-    let blob_path = output_dir.path().join("blobs/001/1.json");
+    let blobs = read_blobs(output_dir.path());
+    assert_eq!(blobs.len(), 2, "one line per article");
+    assert_eq!(blobs[0].id, 1);
+    assert_eq!(blobs[0].title, "Rust (programming language)");
     assert!(
-        blob_path.exists(),
-        "Blob file should exist at {:?}",
-        blob_path
+        blobs[0]
+            .abstract_text
+            .contains("systems programming language")
     );
-
-    let blob_content = std::fs::read_to_string(&blob_path).unwrap();
-    let blob: ArticleBlob = serde_json::from_str(&blob_content).unwrap();
-    assert_eq!(blob.id, 1);
-    assert_eq!(blob.title, "Rust (programming language)");
-    assert!(blob.abstract_text.contains("systems programming language"));
+    assert!(!output_dir.path().join("blobs/001/1.json").exists());
 }
 
 #[test]
@@ -779,6 +777,14 @@ fn sorted_lines(path: &std::path::Path) -> Vec<String> {
         .collect();
     lines.sort();
     lines
+}
+
+fn read_blobs(dir: &std::path::Path) -> Vec<ArticleBlob> {
+    std::fs::read_to_string(dir.join("content.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
 #[test]

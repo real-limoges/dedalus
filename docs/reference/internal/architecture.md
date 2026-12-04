@@ -4,18 +4,14 @@ Dedalus reads a compressed Wikipedia XML dump.
 It writes CSV files describing the link graph and one JSON blob per article.
 It also writes `analytics.csv`, with PageRank, community and degree per article, and a DuckDB database file holding all of it.
 The CSVs are the hand-off between passes; the DuckDB file is a copy of them for querying.
-`dedalus pipeline` runs every pass in order; each pass is also its own subcommand.
+`dedalus pipeline` runs every pass in this order; each pass is also its own subcommand.
 
-```mermaid
-flowchart TB
-  dump["Dump (.xml.bz2)"] --> index["Index pass"]
-  index --> extract["Extract pass"]
-  extract --> analytics["Analytics pass"]
-  analytics --> load["Load pass"]
-  class dump tone-gray
-  class index,extract tone-blue
-  class analytics,load tone-amber
-```
+1. **Index** reads the dump (`.xml.bz2`).
+2. **Extract** reads the dump again and writes the CSVs.
+3. **Analytics** reads the CSVs and writes `analytics.csv`.
+4. **Load** copies the CSVs into DuckDB.
+
+The first two passes read the dump; the last two work only from the CSVs.
 
 ## The Passes
 

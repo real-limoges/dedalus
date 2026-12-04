@@ -293,8 +293,6 @@ Plan for 16 GB of RAM or more and an SSD.
    PageRank spreads the rank of pages with no outgoing links evenly, so ranks sum to 1.
 4. **Load**: one `CREATE TABLE ... AS SELECT ... FROM read_csv(...)` per CSV, with explicit column types.
 
-`docs/reference/internal/architecture.md` has the longer version.
-
 ## Development
 
 ```bash

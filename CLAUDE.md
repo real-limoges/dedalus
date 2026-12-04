@@ -8,7 +8,6 @@ Dedalus is a Rust pipeline that turns a compressed Wikipedia XML dump (`.xml.bz2
 It writes nodes, edges, categories, images and external links as CSV files, and article content as sharded JSON blobs.
 It computes PageRank, label-propagation communities and degree into `analytics.csv`, and loads all of it into a single DuckDB file.
 With a multistream dump and its index file, both the indexing and extraction passes decompress and parse bz2 streams in parallel across every core.
-`docs/reference/internal/architecture.md` is the one-page map of the passes and the files they write.
 
 ## Build & Optimization
 
