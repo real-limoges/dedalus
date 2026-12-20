@@ -20,7 +20,9 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Parser)]
 #[command(name = "dedalus")]
-#[command(about = "Extract Wikipedia dumps into graph CSVs, JSON blobs, analytics and DuckDB")]
+#[command(
+    about = "Extract Wikipedia dumps into graph CSVs, article content, analytics, and DuckDB"
+)]
 struct Cli {
     /// Verbosity level (-v, -vv, -vvv)
     #[arg(short, long, action = clap::ArgAction::Count, global = true)]
@@ -34,7 +36,7 @@ struct Cli {
 enum Commands {
     /// Download one dated multistream dump and its index, verified by SHA-1
     Download(DownloadArgs),
-    /// Extract a Wikipedia dump into CSV files and JSON blobs
+    /// Extract a Wikipedia dump into CSV files and content.jsonl
     Extract(ExtractArgs),
     /// Compute graph analytics (PageRank, communities, degree) into analytics.csv
     Analytics(AnalyticsArgs),
@@ -72,10 +74,6 @@ struct ExtractArgs {
     /// Output directory for generated files
     #[arg(short, long)]
     output: String,
-
-    /// Number of shards for blob storage
-    #[arg(long, default_value_t = dedalus::config::SHARD_COUNT, value_parser = at_least_one)]
-    shard_count: u32,
 
     /// Read only this many pages from the start of the dump (for testing)
     #[arg(long)]
@@ -145,10 +143,6 @@ struct PipelineArgs {
     /// Output directory for generated files
     #[arg(short, long)]
     output: String,
-
-    /// Number of shards for blob storage
-    #[arg(long, default_value_t = dedalus::config::SHARD_COUNT, value_parser = at_least_one)]
-    shard_count: u32,
 
     /// Read only this many pages from the start of the dump (for testing)
     #[arg(long)]
@@ -235,7 +229,6 @@ fn run_extract(args: ExtractArgs) -> Result<()> {
     let job = ExtractJob {
         input: args.input,
         output: args.output,
-        shard_count: args.shard_count,
         limit: args.limit,
         dry_run: args.dry_run,
         resume: args.resume,
@@ -347,7 +340,6 @@ fn run_pipeline(args: PipelineArgs) -> Result<()> {
     println!("==> Step {step}/{step_count}: Extracting Wikipedia dump...");
     println!("    Input:       {}", args.input);
     println!("    Output:      {}", args.output);
-    println!("    Blob shards: {}", args.shard_count);
     if let Some(limit) = args.limit {
         println!("    Limit:       {} pages", limit);
     }
@@ -356,7 +348,6 @@ fn run_pipeline(args: PipelineArgs) -> Result<()> {
     run_extract(ExtractArgs {
         input: args.input.clone(),
         output: args.output.clone(),
-        shard_count: args.shard_count,
         limit: args.limit,
         dry_run: false,
         resume: args.resume,
@@ -456,29 +447,15 @@ fn run_stats(args: StatsArgs) -> Result<()> {
     }
     println!();
 
-    println!("Blob Directories:");
-    let blobs_dir = output_dir.join("blobs");
-    if blobs_dir.exists() {
-        let mut blob_count = 0u64;
-        let mut blob_size = 0u64;
-        if let Ok(shard_dirs) = fs::read_dir(&blobs_dir) {
-            for shard_dir in shard_dirs.filter_map(|e| e.ok()) {
-                if shard_dir.file_type().map(|t| t.is_dir()).unwrap_or(false)
-                    && let Ok(files) = fs::read_dir(shard_dir.path())
-                {
-                    for file in files.filter_map(|e| e.ok()) {
-                        if file.file_name().to_string_lossy().ends_with(".json") {
-                            blob_count += 1;
-                            blob_size += file.metadata().map(|m| m.len()).unwrap_or(0);
-                        }
-                    }
-                }
-            }
-        }
-        println!("  Total blobs: {}", blob_count);
-        println!("  Disk usage:  {}", format_size(blob_size));
-    } else {
-        println!("  None found");
+    println!("Content:");
+    let content = output_dir.join(dedalus::models::CONTENT_FILE);
+    match fs::metadata(&content) {
+        Ok(meta) => println!(
+            "  {} ({})",
+            dedalus::models::CONTENT_FILE,
+            format_size(meta.len())
+        ),
+        Err(_) => println!("  None found"),
     }
     println!();
 

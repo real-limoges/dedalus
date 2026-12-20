@@ -1,4 +1,4 @@
-//! Load pass: one DuckDB table per CSV, with explicit column types so
+//! Load pass: one DuckDB table per CSV and one for `content.jsonl`, with explicit column types so
 //! the typed headers (`id:ID`, `:START_ID`) are not parsed.
 //!
 //! Built in `<db>.tmp` and renamed, so a failed build keeps the old database.
@@ -6,6 +6,7 @@
 
 use crate::analytics::ANALYTICS_FILE;
 use crate::csv_util::{self, CsvType};
+use crate::models::CONTENT_FILE;
 use anyhow::{Context, Result, bail};
 use duckdb::Connection;
 use std::fs;
@@ -52,9 +53,16 @@ pub struct LoadStats {
     pub elapsed_secs: f64,
 }
 
+#[derive(Clone, Copy)]
+enum SourceFormat {
+    Csv,
+    JsonLines,
+}
+
 struct TableSpec {
     name: &'static str,
     file: String,
+    format: SourceFormat,
     /// A DuckDB struct literal of column name to type.
     columns: &'static str,
     /// Drops the constant `:LABEL` and `:TYPE` columns; `links` keeps `:TYPE`, where it varies.
@@ -107,6 +115,7 @@ fn table_spec(csv_type: CsvType) -> TableSpec {
     TableSpec {
         name,
         file: csv_type.file_name(),
+        format: SourceFormat::Csv,
         columns,
         select,
     }
@@ -116,9 +125,41 @@ fn analytics_spec() -> TableSpec {
     TableSpec {
         name: "analytics",
         file: ANALYTICS_FILE.to_string(),
+        format: SourceFormat::Csv,
         columns: "{'id': 'UINTEGER', 'pagerank': 'DOUBLE', 'community': 'UINTEGER', \
                   'degree': 'UINTEGER'}",
         select: "id, pagerank, community, degree",
+    }
+}
+
+fn content_spec() -> TableSpec {
+    TableSpec {
+        name: "article_content",
+        file: CONTENT_FILE.to_string(),
+        format: SourceFormat::JsonLines,
+        columns: "{'id': 'UINTEGER', 'title': 'VARCHAR', 'abstract_text': 'VARCHAR', \
+                  'categories': 'VARCHAR[]', 'infoboxes': 'JSON', 'sections': 'VARCHAR[]', \
+                  'timestamp': 'VARCHAR', 'is_disambiguation': 'BOOLEAN'}",
+        select: "id, title, abstract_text, \
+                 coalesce(categories, []::VARCHAR[]) AS categories, \
+                 coalesce(infoboxes, '[]'::JSON) AS infoboxes, \
+                 coalesce(sections, []::VARCHAR[]) AS sections, \
+                 timestamp, \
+                 coalesce(is_disambiguation, false) AS is_disambiguation",
+    }
+}
+
+fn source_sql(spec: &TableSpec, path: &Path) -> String {
+    let path = sql_string(&path.to_string_lossy());
+    match spec.format {
+        SourceFormat::Csv => format!(
+            "read_csv({path}, header = true, quote = '\"', escape = '\"', columns = {})",
+            spec.columns
+        ),
+        SourceFormat::JsonLines => format!(
+            "read_json({path}, format = 'newline_delimited', columns = {})",
+            spec.columns
+        ),
     }
 }
 
@@ -130,7 +171,11 @@ pub fn run_load(config: &LoadConfig) -> Result<LoadStats> {
 
     // Check every input before touching any database file.
     csv_util::require_csvs(output_dir)?;
-    let mut specs: Vec<TableSpec> = CsvType::ALL.iter().map(|&t| table_spec(t)).collect();
+    let mut specs: Vec<TableSpec> = CsvType::ALL
+        .iter()
+        .map(|&t| table_spec(t))
+        .chain([content_spec()])
+        .collect();
     for spec in &specs {
         let path = Path::new(output_dir).join(&spec.file);
         if !path.is_file() {
@@ -179,12 +224,10 @@ fn build_database(
         let csv_path = Path::new(output_dir).join(&spec.file);
         info!(table = spec.name, file = %csv_path.display(), "Loading table");
         conn.execute_batch(&format!(
-            "CREATE TABLE {name} AS SELECT {select} FROM read_csv({path}, header = true, \
-             quote = '\"', escape = '\"', columns = {columns});",
+            "CREATE TABLE {name} AS SELECT {select} FROM {source};",
             name = spec.name,
             select = spec.select,
-            path = sql_string(&csv_path.to_string_lossy()),
-            columns = spec.columns,
+            source = source_sql(spec, &csv_path),
         ))
         .with_context(|| format!("Failed to load {}", csv_path.display()))?;
         let rows: i64 =
@@ -242,6 +285,13 @@ mod tests {
             )
             .unwrap();
         }
+        std::fs::write(
+            dir.join(CONTENT_FILE),
+            "{\"id\":1,\"title\":\"O'Brien\",\"abstract_text\":\"Lead.\",\
+             \"categories\":[\"Science\"],\"sections\":[\"History\"],\"is_disambiguation\":true}\n\
+             {\"id\":2,\"title\":\"Back\",\"abstract_text\":\"\"}\n",
+        )
+        .unwrap();
     }
 
     fn config_for(dir: &TempDir) -> LoadConfig {
@@ -267,7 +317,11 @@ mod tests {
         let counts: Vec<(&str, u64)> = stats.tables.clone();
         assert_eq!(counts[0], ("articles", 2));
         assert_eq!(counts[1], ("links", 2));
-        assert_eq!(counts.len(), CsvType::ALL.len());
+        assert_eq!(
+            counts.len(),
+            CsvType::ALL.len() + 1,
+            "the CSVs and article_content"
+        );
         assert_eq!(
             query_strings(&stats.db_path, "SELECT title FROM articles ORDER BY id"),
             vec!["O'Brien, \"Pat\"", "Back\\slash"]
@@ -277,6 +331,22 @@ mod tests {
             vec!["LINKS_TO", "SEE_ALSO"]
         );
         assert!(!with_suffix(&stats.db_path, ".tmp").exists());
+    }
+
+    #[test]
+    fn content_fills_left_out_fields_with_empty_values() {
+        let dir = TempDir::new().unwrap();
+        write_merged_csvs(dir.path());
+        let db = run_load(&config_for(&dir)).unwrap().db_path;
+
+        assert_eq!(
+            query_strings(
+                &db,
+                "SELECT id || ' ' || len(categories) || ' ' || is_disambiguation \
+                 FROM article_content ORDER BY id"
+            ),
+            vec!["1 1 true", "2 0 false"]
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Project Overview
 
 Dedalus is a Rust pipeline that turns a compressed Wikipedia XML dump (`.xml.bz2`) into graph data.
-It writes nodes, edges, categories, images and external links as CSV files, and article content as sharded JSON blobs.
+It writes nodes, edges, categories, images and external links as CSV files, and article content as one JSON line per article in `content.jsonl`.
 It computes PageRank, label-propagation communities and degree into `analytics.csv`, and loads all of it into a single DuckDB file.
 With a multistream dump and its index file, both the indexing and extraction passes decompress and parse bz2 streams in parallel across every core.
 
@@ -96,7 +96,6 @@ dedalus pipeline -i <path-to-dump.xml.bz2> -o <output-directory>
 **Pipeline flags:**
 - `-i` / `--input`: path to the `.xml.bz2` dump (required)
 - `-o` / `--output`: output directory (required)
-- `--shard-count`: JSON blob shard directories (default 1000, at least 1)
 - `--limit`: stop after this many pages (exact, and stops reading the dump)
 - `--checkpoint-interval`: pages per extraction chunk; a checkpoint is saved after each (default 10000)
 - `--resume`: resume extraction from the last checkpoint
@@ -113,7 +112,7 @@ dedalus pipeline -i <path-to-dump.xml.bz2> -o <output-directory>
 dedalus extract -i <path-to-dump.xml.bz2> -o <output-directory>
 ```
 
-Takes the extraction flags above (`--shard-count`, `--limit`, `--checkpoint-interval`, `--resume`, `--no-cache`, `--clean`, `--multistream-index`) plus `--dry-run`, which writes nothing.
+Takes the extraction flags above (`--limit`, `--checkpoint-interval`, `--resume`, `--no-cache`, `--clean`, `--multistream-index`) plus `--dry-run`, which writes nothing.
 
 ### Analytics
 
@@ -131,12 +130,12 @@ dedalus load -o <output-directory> [--db-path wikipedia.duckdb] [--clean]
 ```
 
 Needs the CSVs from extract.
-Creates one DuckDB table per CSV (`articles`, `links`, `categories`, `article_categories`, `images`, `article_images`, `external_links`, `article_external_links`) and `analytics` when `analytics.csv` exists.
+Creates one DuckDB table per CSV (`articles`, `links`, `categories`, `article_categories`, `images`, `article_images`, `external_links`, `article_external_links`), `article_content` from `content.jsonl`, and `analytics` when `analytics.csv` exists.
 Refuses to replace an existing database without `--clean`.
 
 ### Stats and TUI
 
-`dedalus stats -o <dir>` shows CSV sizes, blob counts, the DuckDB file size and total disk usage.
+`dedalus stats -o <dir>` shows CSV sizes, the size of `content.jsonl`, the DuckDB file size and total disk usage.
 `dedalus tui` opens a form per operation (Extract, Analytics, Load) with live stats and a scrolling log.
 
 ### Global Flags
@@ -147,21 +146,21 @@ Refuses to replace an existing database without `--clean`.
 
 ```bash
 # Full pipeline
-dedalus pipeline -i enwiki-latest-pages-articles-multistream.xml.bz2 -o out/ -v
+dedalus pipeline -i enwiki-latest-pages-articles-multistream.xml.bz2 -o output/ -v
 
 # Small test run
-dedalus pipeline -i enwiki-latest-pages-articles-multistream.xml.bz2 -o out/ --limit 10000 -v
+dedalus pipeline -i enwiki-latest-pages-articles-multistream.xml.bz2 -o output/ --limit 10000 -v
 
 # CSVs only
-dedalus pipeline -i enwiki-latest-pages-articles-multistream.xml.bz2 -o out/ --no-load -v
+dedalus pipeline -i enwiki-latest-pages-articles-multistream.xml.bz2 -o output/ --no-load -v
 
 # Step by step
-dedalus extract -i enwiki-latest-pages-articles-multistream.xml.bz2 -o out/ -v
-dedalus analytics -o out/
-dedalus load -o out/ --clean
+dedalus extract -i enwiki-latest-pages-articles-multistream.xml.bz2 -o output/ -v
+dedalus analytics -o output/
+dedalus load -o output/ --clean
 
 # Resume an interrupted extraction
-dedalus extract -i enwiki-latest-pages-articles-multistream.xml.bz2 -o out/ --resume -v
+dedalus extract -i enwiki-latest-pages-articles-multistream.xml.bz2 -o output/ --resume -v
 ```
 
 ## Architecture
@@ -189,21 +188,21 @@ The CSVs are the hand-off between passes; the DuckDB file is a queryable copy of
   The index stores and looks up titles in this form.
 - **`index.rs`**: `WikiIndex`; `WikiIndex::new` follows every redirect chain once, up to `REDIRECT_MAX_DEPTH` (5) hops, and keeps each redirect's final page id (unresolvable redirects are dropped).
   `resolve_id` normalizes the title and makes at most two hash lookups; `resolve_canonical` skips the normalizing for a title already in canonical form.
-- **`extract.rs`**: `extract_article` (one page into `ArticleRows` and a blob, pure), the `Extractor` whose `process_chunk` writes a chunk's blobs and returns its rows in dump order, `OutputFiles` (the one writer; `EntityFiles` dedupes category, image and external link nodes with an `FxHashSet`), `write_chunk` (appends, counts, flushes, saves the checkpoint), `PageSource` (sequential or multistream chunks), `run_extraction_with_stats` (returns `ExtractionEnd::Completed` or `Cancelled`), and `run_extract_job`, the shared entry point for the CLI and the TUI.
-  Outputs `nodes`, `edges` (LINKS_TO or SEE_ALSO), `categories`, `article_categories`, `image_nodes`, `article_images`, `external_link_nodes`, `article_external_links` (each `.csv`) and `blobs/{shard:03}/{id}.json`.
+- **`extract.rs`**: `extract_article` (one page into `ArticleRows` and a blob, pure), `process_chunk` (a chunk's rows and serialized blobs, in dump order), `OutputFiles` (the one writer, which also appends each blob to `content.jsonl`; `EntityFiles` dedupes category, image and external link nodes with an `FxHashSet`), `write_chunk` (appends, counts, flushes, saves the checkpoint), `PageSource` (sequential or multistream chunks), `run_extraction_with_stats` (returns `ExtractionEnd::Completed` or `Cancelled`), and `run_extract_job`, the shared entry point for the CLI and the TUI.
+  Outputs `nodes`, `edges` (LINKS_TO or SEE_ALSO), `categories`, `article_categories`, `image_nodes`, `article_images`, `external_link_nodes`, `article_external_links` (each `.csv`) and `content.jsonl`.
   A fresh run overwrites the CSVs and removes an old `analytics.csv`.
-- **`checkpoint.rs`**: `Checkpoint` holds the `RunIdentity` (input path, mtime, size, output dir, blob shard count, reading mode), a `ResumePoint` (`AfterPages` for sequential dumps, `AfterStreams` for multistream), pages read, each CSV's byte length, and stats.
-  On resume each CSV is truncated back to its recorded length.
+- **`checkpoint.rs`**: `Checkpoint` holds the `RunIdentity` (input path, mtime, size, output dir, reading mode), a `ResumePoint` (`AfterPages` for sequential dumps, `AfterStreams` for multistream), pages read, the byte length of each CSV and of `content.jsonl`, and stats.
+  On resume each CSV and `content.jsonl` is truncated back to its recorded length.
 - **`atomic_file.rs`**: `write_atomically` writes `<path>.tmp`, flushes, syncs and renames.
 - **`csv_util.rs`**: `CsvType` (`base_name`, `header`, `file_name`) and `require_csvs`, which analytics and load call first.
 - **`analytics.rs`**: two-pass CSR build over LINKS_TO edges (duplicate node ids and edges to unknown pages are skipped and counted), PageRank in f64 with the rank of pages without outgoing links spread evenly, parallel synchronous label propagation (each node also votes for its own label, ties go to the smallest, every pass logs how many labels changed), degree, `analytics.csv`.
 - **`load.rs`**: DuckDB `read_csv` per table with explicit column types; built in `<db>.tmp` and renamed.
 - **`content.rs`**: regex and bracket-matching wikitext extraction: `extract_abstract` (lead section as plain text), `extract_sections`, `see_also_section_range` (ends at the next level-2 heading), `extract_categories`, `extract_images`, `extract_external_links`, `is_disambiguation`, `strip_templates`.
 - **`infobox.rs`**: brace-matching `{{Infobox ...}}` parser; fields split only at template and link depth zero.
-- **`models.rs`**: `WikiPage`, `PageType`, `EdgeType`, `ArticleBlob` (empty fields skipped in JSON).
+- **`models.rs`**: `WikiPage`, `PageType`, `EdgeType`, `ArticleBlob` (empty fields skipped in JSON), `CONTENT_FILE`.
 - **`stats.rs`**: `ExtractionStats`, atomic counters with checkpoint round-tripping.
 - **`cache.rs`**: `index.cache` via `postcard`, validated against `CACHE_VERSION`, the input path, and the input's mtime and size.
-- **`config.rs`**: constants: `REDIRECT_MAX_DEPTH` (5), `SHARD_COUNT` (1000), `CHECKPOINT_INTERVAL` (10000), `PAGES_PER_STREAM` (100), `CACHE_VERSION` (5), `CHECKPOINT_VERSION` (6), buffer sizes, `PAGERANK_ITERATIONS` (20), `PAGERANK_DAMPING` (0.85), `PAGERANK_EPSILON` (1e-6), `LABEL_PROPAGATION_MAX_ITERATIONS` (50).
+- **`config.rs`**: constants: `REDIRECT_MAX_DEPTH` (5), `CHECKPOINT_INTERVAL` (10000), `PAGES_PER_STREAM` (100), `CACHE_VERSION` (5), `CHECKPOINT_VERSION` (8), buffer sizes, `PAGERANK_ITERATIONS` (20), `PAGERANK_DAMPING` (0.85), `PAGERANK_EPSILON` (1e-6), `LABEL_PROPAGATION_MAX_ITERATIONS` (50).
 - **`tui/`**: `ratatui` + `crossterm`.
   `mod.rs` runs the event loop and restores the terminal on exit and on panic; `app.rs` holds state and validation; `runner.rs` runs each operation on a worker thread that always reports completion, even after a panic; `ui.rs` draws forms, stats, the log and the done screen; `logging.rs` captures `tracing` output; `event.rs` polls input.
 
@@ -226,7 +225,7 @@ The CSVs are the hand-off between passes; the DuckDB file is a queryable copy of
 - `rayon`: data parallelism for extraction, PageRank and label propagation
 - `clap`: CLI
 - `csv`: CSV reading and writing
-- `serde` / `serde_json`: JSON blobs
+- `serde` / `serde_json`: JSON lines in `content.jsonl`
 - `regex` / `once_cell`: lazily compiled regexes
 - `memchr`: fast template scanning
 - `indicatif`: progress spinners
@@ -295,6 +294,6 @@ A multistream dump is hundreds of thousands of independent streams; with their o
 - **"Multistream index does not match dump"**: the dump is incomplete (often still downloading) or does not belong to that index.
 - **Slow extraction**: release build and a multistream dump; install `lbzip2` for standard dumps.
 - **Index cache invalid**: `--no-cache` rebuilds it; it is also rebuilt automatically when the dump or `CACHE_VERSION` changes.
-- **Checkpoint conflicts**: `--clean` to start over, `--resume` to continue; a checkpoint from a different dump, output directory, blob shard count or reading mode is ignored, as is one from before `CHECKPOINT_VERSION` 6.
+- **Checkpoint conflicts**: `--clean` to start over, `--resume` to continue; a checkpoint from a different dump, output directory or reading mode is ignored, as is one from before `CHECKPOINT_VERSION` 8.
 - **Analytics or load finds no `nodes.csv`**: run `dedalus extract -o <dir>` first.
 - **Load refuses an existing database**: pass `--clean`.

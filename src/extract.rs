@@ -1,11 +1,11 @@
-//! Extraction pass: articles to CSV rows and JSON blobs.
+//! Extraction pass: articles to CSV rows and lines of `content.jsonl`.
 //!
 //! Pages are processed in parallel one chunk at a time; a checkpoint is saved
 //! after each chunk is flushed, so it only describes output fully on disk.
 
 use crate::cache;
 use crate::checkpoint::{self, Checkpoint, CheckpointManager, ResumePoint, RunIdentity};
-use crate::config::{CSV_READER_BUF_SIZE, PAGES_PER_STREAM};
+use crate::config::{CSV_WRITER_BUF_SIZE, PAGES_PER_STREAM};
 use crate::content;
 use crate::csv_util::CsvType;
 use crate::index::WikiIndex;
@@ -52,7 +52,7 @@ fn open_sink(path: &Path, mode: OpenMode) -> Result<Box<dyn Write + Send>> {
             .with_context(|| format!("Failed to open {} for append", path.display()))?,
     };
     Ok(Box::new(BufWriter::with_capacity(
-        CSV_READER_BUF_SIZE,
+        CSV_WRITER_BUF_SIZE,
         file,
     )))
 }
@@ -76,7 +76,6 @@ fn open_csv(
     Ok(writer)
 }
 
-/// In the order checkpoints record them
 fn output_file_names() -> Vec<String> {
     CsvType::ALL
         .iter()
@@ -151,6 +150,7 @@ struct OutputFiles {
 }
 
 impl OutputFiles {
+    /// On resume, call after `truncate_to_checkpoint`: the dedupe sets come from the cut files.
     fn open(output_dir: &str, mode: OpenMode) -> Result<Self> {
         let open = |csv_type: CsvType| {
             open_csv(output_dir, &csv_type.file_name(), csv_type.header(), mode)
@@ -239,7 +239,7 @@ enum AfterChunk {
     NoCheckpoint,
 }
 
-/// A chunk whose blobs are written and whose rows are waiting for the writer
+/// A chunk whose rows and blobs are waiting for the writer
 struct ProcessedChunk {
     articles: Vec<ProcessedArticle>,
     after: AfterChunk,
@@ -251,10 +251,9 @@ fn write_chunk(
     checkpoint_mgr: Option<&CheckpointManager>,
     stats: &ExtractionStats,
 ) -> Result<()> {
-    for rows in &chunk.rows {
-        files.append(rows, stats)?;
+    for article in &chunk.articles {
+        files.append(article, stats)?;
     }
-    stats.add_blobs(chunk.blobs_written);
     files.flush()?;
     if let (Some(mgr), AfterChunk::Checkpoint { point, pages_read }) = (checkpoint_mgr, chunk.after)
     {
@@ -264,8 +263,8 @@ fn write_chunk(
 }
 
 /// Drops rows written after the checkpoint, including a half-written one.
-fn truncate_to_checkpoint(output_dir: &str, csv_lengths: &[(String, u64)]) -> Result<()> {
-    for (name, len) in csv_lengths {
+fn truncate_to_checkpoint(output_dir: &str, file_lengths: &[(String, u64)]) -> Result<()> {
+    for (name, len) in file_lengths {
         let path = Path::new(output_dir).join(name);
         let file = OpenOptions::new()
             .write(true)
@@ -332,20 +331,6 @@ fn process_article_edges(
     (local_edges, invalid_count)
 }
 
-/// Flushes explicitly so a write error is not lost on drop.
-fn write_article_blob(output_dir: &str, shard_count: u32, blob: &ArticleBlob) -> Result<()> {
-    let shard = blob.id % shard_count;
-    let blob_path = format!("{}/blobs/{:03}/{}.json", output_dir, shard, blob.id);
-    let file = File::create(&blob_path).with_context(|| format!("Failed to create {blob_path}"))?;
-    let mut writer = BufWriter::new(file);
-    serde_json::to_writer(&mut writer, blob)
-        .with_context(|| format!("Failed to serialize {blob_path}"))?;
-    writer
-        .flush()
-        .with_context(|| format!("Failed to write {blob_path}"))?;
-    Ok(())
-}
-
 /// Everything one article adds to the CSVs, worked out without touching any file.
 /// Names are deduped within the article; the writer decides whether one is new to the run.
 struct ArticleRows {
@@ -385,7 +370,7 @@ struct ExtractedArticle {
     content: Content,
 }
 
-/// One line of `content.jsonl`, but without the newline
+/// A line of `content.jsonl` (no newline)
 enum ContentLine {
     Json(Vec<u8>),
     NoText,
@@ -467,7 +452,7 @@ fn process_article(page: WikiPage, index: &WikiIndex) -> Result<ProcessedArticle
     let line = match content {
         Content::Blob(blob) => ContentLine::Json(
             serde_json::to_vec(&blob)
-                .with_context(|| format!("Failed to serialize the blogb of page {}", blob.id))?,
+                .with_context(|| format!("Failed to serialize the blob of page {}", blob.id))?,
         ),
         Content::NoText => ContentLine::NoText,
     };
@@ -477,7 +462,6 @@ fn process_article(page: WikiPage, index: &WikiIndex) -> Result<ProcessedArticle
     })
 }
 
-/// In dump order; non-articles produce nothing
 fn process_chunk(
     pages: Vec<WikiPage>,
     index: &WikiIndex,
@@ -618,7 +602,6 @@ pub struct ExtractionConfig<'a> {
     pub input_path: &'a str,
     pub output_dir: &'a str,
     pub index: &'a WikiIndex,
-    pub shard_count: u32,
     pub limit: Option<u64>,
     pub dry_run: bool,
     pub chunk_pages: u32,
@@ -663,10 +646,9 @@ pub fn run_extraction_with_stats(
     config: &ExtractionConfig,
     stats: Arc<ExtractionStats>,
     cancel: Arc<AtomicBool>,
-    hid_progress: bool,
+    hide_progress: bool,
 ) -> Result<ExtractionEnd> {
     let output_dir = config.output_dir;
-    ensure!(config.shard_count >= 1, "--shard-count must be at least 1");
 
     let resume = config.resume_from;
     if let Some(cp) = resume {
@@ -686,7 +668,7 @@ pub fn run_extraction_with_stats(
     if mode == OpenMode::DryRun {
         info!("Dry run mode - no files will be written")
     } else {
-        prepare_output_dir(output_dir, config.shard_count)?;
+        prepare_output_dir(output_dir)?;
     }
     if mode == OpenMode::Fresh {
         remove_stale_analytics(output_dir)?;
@@ -711,9 +693,11 @@ pub fn run_extraction_with_stats(
     )?;
     let chunk_pages = config.chunk_pages.max(1) as usize;
     let mut pages_read = resume.map_or(0, |cp| cp.pages_read);
-    let progress = progress_bar(hid_progress);
+    let progress = progress_bar(hide_progress);
 
     let mut chunk = source.next_chunk(chunk_pages)?;
+    // The chunk processed in the last pass, written during this one.
+    let mut unwritten: Option<ProcessedChunk> = None;
     let end = loop {
         let Some(mut pages) = chunk else {
             break ExtractionEnd::Completed;
@@ -724,20 +708,32 @@ pub fn run_extraction_with_stats(
         let limit_reached = apply_limit(&mut pages, config.limit, pages_read);
         pages_read += pages.len() as u64;
         let after = after_chunk(limit_reached, source.position(), pages_read);
+        let to_write = unwritten.take();
 
-        // Read the next chunk while current is processed
-        let (next, processed) = if limit_reached {
-            (Ok(None), extractor.process_chunk(pages, after))
-        } else {
-            rayon::join(
-                || source.next_chunk(chunk_pages),
-                || extractor.process_chunk(pages, after),
-            )
-        };
-        write_chunk(&mut files, processed?, config.checkpoint_mgr, &stats)?;
+        // Read the next chunk, process this one and write the last, all at once.
+        let (next, (processed, written)) = rayon::join(
+            || match limit_reached {
+                true => Ok(None),
+                false => source.next_chunk(chunk_pages),
+            },
+            || {
+                rayon::join(
+                    || process_chunk(pages, config.index, after),
+                    || match to_write {
+                        Some(done) => write_chunk(&mut files, done, config.checkpoint_mgr, &stats),
+                        None => Ok(()),
+                    },
+                )
+            },
+        );
+        written?;
+        unwritten = Some(processed?);
         report_progress(&progress, &stats);
         chunk = next?;
     };
+    if let Some(last) = unwritten {
+        write_chunk(&mut files, last, config.checkpoint_mgr, &stats)?;
+    }
 
     progress.finish_and_clear();
     files.flush()?;
@@ -758,7 +754,7 @@ pub fn run_extraction_with_stats(
     Ok(end)
 }
 
-fn prepare_output_dir(output_dir: &str, shard_count: u32) -> Result<()> {
+fn prepare_output_dir(output_dir: &str) -> Result<()> {
     let output_path = Path::new(output_dir);
     fs::create_dir_all(output_path)
         .with_context(|| format!("Failed to create output directory: {}", output_dir))?;
@@ -767,12 +763,6 @@ fn prepare_output_dir(output_dir: &str, shard_count: u32) -> Result<()> {
     fs::write(&test_file, "test")
         .with_context(|| format!("Output directory is not writable: {}", output_dir))?;
     fs::remove_file(&test_file).ok();
-
-    for shard in 0..shard_count {
-        let dir_path = format!("{}/blobs/{:03}", output_dir, shard);
-        fs::create_dir_all(&dir_path)
-            .with_context(|| format!("Failed to create blob directory: {}", dir_path))?;
-    }
     Ok(())
 }
 
@@ -807,7 +797,6 @@ fn progress_bar(hidden: bool) -> ProgressBar {
 pub struct ExtractJob {
     pub input: String,
     pub output: String,
-    pub shard_count: u32,
     pub limit: Option<u64>,
     pub dry_run: bool,
     pub resume: bool,
@@ -832,8 +821,6 @@ pub fn run_extract_job(
     cancel: Arc<AtomicBool>,
     hide_progress: bool,
 ) -> Result<ExtractReport> {
-    ensure!(job.shard_count >= 1, "--shard-count must be at least 1");
-
     if job.clean && Path::new(&job.output).exists() {
         info!("Cleaning output directory: {}", job.output);
         fs::remove_dir_all(&job.output)
@@ -859,7 +846,7 @@ pub fn run_extract_job(
     let indexing_secs = start_indexing.elapsed().as_secs_f64();
     info!(duration_secs = indexing_secs, "Indexing complete");
 
-    let identity = RunIdentity::of(&job.input, &job.output, job.shard_count, ranges.is_some())?;
+    let identity = RunIdentity::of(&job.input, &job.output, ranges.is_some())?;
     let checkpoint_mgr = (!job.dry_run).then(|| CheckpointManager::new(identity.clone()));
     let checkpoint = if job.resume && !job.clean {
         let found = checkpoint::load_if_valid(&identity)?;
@@ -884,7 +871,6 @@ pub fn run_extract_job(
         input_path: &job.input,
         output_dir: &job.output,
         index: &index,
-        shard_count: job.shard_count,
         limit: job.limit,
         dry_run: job.dry_run,
         chunk_pages: job.checkpoint_interval,
@@ -1085,7 +1071,7 @@ mod tests {
         let out = dir.path().to_str().unwrap();
         fs::write(dir.path().join("nodes.csv"), "header\nrow1\nrow2 partial").unwrap();
 
-        truncate_to_checkpoint(output_dir, &cp.file_lengths)?;
+        truncate_to_checkpoint(out, &[("nodes.csv".to_string(), 12)]).unwrap();
 
         assert_eq!(
             fs::read_to_string(dir.path().join("nodes.csv")).unwrap(),
@@ -1105,7 +1091,7 @@ mod tests {
     fn extract_article_works_out_rows_and_blob() {
         let page = WikiPage {
             text: Some(
-                "[[rust]][[Nowhere]][[Category:Crabs]][Category:Crabs]]
+                "[[rust]] [[Nowhere]] [[Category:Crabs]] [[Category:Crabs]] \
                  [[File:Ferris.png|thumb]] [https://rustacean.net site]"
                     .to_string(),
             ),

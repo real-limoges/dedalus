@@ -2,7 +2,7 @@
 name = "dedalus"
 version = "0.1.0"
 edition = "2024"
-description = "A Rust pipeline that extracts Wikipedia dumps into graph CSVs, JSON blobs and graph analytics"
+description = "A Rust pipeline that extracts Wikipedia dumps into graph CSVs, article content as JSON lines, and graph analytics"
 repository = "https://github.com/real-limoges/dedalus"
 license = "BSD-2-Clause"
 authors = ["Real Limoges"]

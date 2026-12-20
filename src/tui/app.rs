@@ -50,7 +50,6 @@ impl Operation {
 pub enum ExtractField {
     Input,
     Output,
-    BlobShards,
     Limit,
     Checkpoint,
     DryRun,
@@ -76,7 +75,6 @@ pub enum LoadField {
 pub static EXTRACT_FIELDS: &[ExtractField] = &[
     ExtractField::Input,
     ExtractField::Output,
-    ExtractField::BlobShards,
     ExtractField::Limit,
     ExtractField::Checkpoint,
     ExtractField::DryRun,
@@ -96,7 +94,6 @@ pub static LOAD_FIELDS: &[LoadField] = &[LoadField::Output, LoadField::DbPath, L
 pub struct ExtractConfig {
     pub input: String,
     pub output: String,
-    pub blob_shards: String,
     pub limit: String,
     pub checkpoint: String,
     pub dry_run: bool,
@@ -110,7 +107,6 @@ impl Default for ExtractConfig {
         Self {
             input: String::new(),
             output: "output".to_string(),
-            blob_shards: crate::config::SHARD_COUNT.to_string(),
             limit: String::new(),
             checkpoint: crate::config::CHECKPOINT_INTERVAL.to_string(),
             dry_run: false,
@@ -257,7 +253,6 @@ impl App {
             Operation::Extract => match EXTRACT_FIELDS[self.field_index] {
                 ExtractField::Input => Some(&mut self.extract_config.input),
                 ExtractField::Output => Some(&mut self.extract_config.output),
-                ExtractField::BlobShards => Some(&mut self.extract_config.blob_shards),
                 ExtractField::Limit => Some(&mut self.extract_config.limit),
                 ExtractField::Checkpoint => Some(&mut self.extract_config.checkpoint),
                 _ => None,
@@ -285,9 +280,6 @@ impl App {
                 }
                 if self.extract_config.output.is_empty() {
                     return Err("Output directory is required".to_string());
-                }
-                if !matches!(self.extract_config.blob_shards.parse::<u32>(), Ok(n) if n >= 1) {
-                    return Err("Blob shards must be a number of at least 1".to_string());
                 }
                 if !self.extract_config.limit.is_empty()
                     && self.extract_config.limit.parse::<u64>().is_err()

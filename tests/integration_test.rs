@@ -117,7 +117,6 @@ fn make_config<'a>(
         input_path,
         output_dir,
         index,
-        shard_count: 1000,
         limit,
         dry_run,
         // Two pages per chunk, so the fixture spans several chunks.
@@ -325,7 +324,7 @@ fn extraction_writes_json_blobs() {
             .abstract_text
             .contains("systems programming language")
     );
-    assert!(!output_dir.path().join("blobs/001/1.json").exists());
+    assert!(!output_dir.path().join("blobs").exists());
 }
 
 #[test]
@@ -345,9 +344,8 @@ fn extraction_dry_run_writes_no_files() {
 
     assert_eq!(stats.articles(), 2);
 
-    assert_eq!(stats.blobs(), 0);
-    let blobs_dir = output_dir.path().join("blobs");
-    assert!(!blobs_dir.exists());
+    assert_eq!(stats.blobs(), 2);
+    assert!(!output_dir.path().join("content.jsonl").exists());
 }
 
 #[test]
@@ -377,7 +375,7 @@ fn extraction_writes_one_file_per_csv_type() {
 }
 
 #[test]
-fn two_runs_write_identical_csvs() {
+fn two_runs_write_identical_output() {
     let tmp = create_bz2_xml(&chain_xml(20));
     let input = tmp.path().to_str().unwrap();
     let index = WikiIndex::build(input).unwrap();
@@ -392,8 +390,11 @@ fn two_runs_write_identical_csvs() {
         ))
         .unwrap();
     }
-    for csv_type in CsvType::ALL {
-        let name = csv_type.file_name();
+    for name in CsvType::ALL
+        .iter()
+        .map(|t| t.file_name())
+        .chain(["content.jsonl".to_string()])
+    {
         assert_eq!(
             std::fs::read(a.path().join(&name)).unwrap(),
             std::fs::read(b.path().join(&name)).unwrap(),
@@ -432,10 +433,13 @@ fn rows_come_out_in_dump_order() {
         Group 2,Group 2,Category\n\
         Group 0,Group 0,Category\n"
     );
+
+    let ids: Vec<u32> = read_blobs(dir.path()).iter().map(|blob| blob.id).collect();
+    assert_eq!(ids, (1..=20).collect::<Vec<u32>>());
 }
 
 #[test]
-fn exraction_respects_limit() {
+fn extraction_respects_limit() {
     let tmp = create_bz2_xml(sample_xml());
     let output_dir = TempDir::new().unwrap();
     let index = WikiIndex::build(tmp.path().to_str().unwrap()).unwrap();
@@ -640,9 +644,7 @@ fn blob_contains_enriched_data() {
     );
     run_extraction(&config).unwrap();
 
-    let blob_path = output_dir.path().join("blobs/001/1.json");
-    let blob_content = std::fs::read_to_string(&blob_path).unwrap();
-    let blob: ArticleBlob = serde_json::from_str(&blob_content).unwrap();
+    let blob = read_blobs(output_dir.path()).remove(0);
 
     assert!(!blob.categories.is_empty());
     assert!(
@@ -728,10 +730,7 @@ fn abstract_is_the_lead_without_infobox_or_later_sections() {
     );
     run_extraction(&config).unwrap();
 
-    let blob: ArticleBlob = serde_json::from_str(
-        &std::fs::read_to_string(output_dir.path().join("blobs/001/1.json")).unwrap(),
-    )
-    .unwrap();
+    let blob = read_blobs(output_dir.path()).remove(0);
 
     assert!(
         blob.abstract_text
@@ -801,7 +800,7 @@ fn resume_after_a_crash_matches_an_uninterrupted_run() {
     // Page 9 is written but no checkpoint covers it, as after a crash.
     let dir = TempDir::new().unwrap();
     let out = dir.path().to_str().unwrap();
-    let identity = RunIdentity::of(input, out, 1000, false).unwrap();
+    let identity = RunIdentity::of(input, out, false).unwrap();
     let mgr = CheckpointManager::new(identity.clone());
     let mut first = make_config(input, out, &index, Some(9), false);
     first.checkpoint_mgr = Some(&mgr);
@@ -818,6 +817,9 @@ fn resume_after_a_crash_matches_an_uninterrupted_run() {
 
     let cp = checkpoint::load_if_valid(&identity).unwrap().unwrap();
     assert_eq!(cp.resume_point, ResumePoint::AfterPages(8));
+    // Counts the eight pages on disk, not the ninth a worker was processing.
+    assert_eq!(cp.stats.articles_processed, 8);
+    assert_eq!(cp.stats.blobs_written, 8);
 
     let mut second = make_config(input, out, &index, None, false);
     second.resume_from = Some(&cp);
@@ -825,8 +827,11 @@ fn resume_after_a_crash_matches_an_uninterrupted_run() {
     let stats = run_extraction(&second).unwrap();
 
     assert_eq!(stats.articles(), 20);
-    for csv_type in CsvType::ALL {
-        let name = csv_type.file_name();
+    for name in CsvType::ALL
+        .iter()
+        .map(|t| t.file_name())
+        .chain(["content.jsonl".to_string()])
+    {
         assert_eq!(
             std::fs::read(full_dir.path().join(&name)).unwrap(),
             std::fs::read(dir.path().join(&name)).unwrap(),
@@ -902,6 +907,10 @@ fn extraction_round_trips_into_duckdb() {
     );
     assert_eq!(
         query("SELECT DISTINCT category_id FROM article_categories ORDER BY ALL"),
+        vec!["Programming languages", "Systems programming languages"]
+    );
+    assert_eq!(
+        query("SELECT unnest(categories) FROM article_content WHERE id = 1"),
         vec!["Programming languages", "Systems programming languages"]
     );
     let rank_sum: f64 = db

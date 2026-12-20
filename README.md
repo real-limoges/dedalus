@@ -12,7 +12,7 @@ Every stage also leaves plain CSV files behind, so the output is usable without 
 Wikipedia dump (.xml.bz2)
     |
     v
-[Extract]   ---> CSV files + JSON blobs
+[Extract]   ---> CSV files + content.jsonl
     |
     v
 [Analytics] ---> analytics.csv (PageRank, communities, degree)
@@ -83,7 +83,6 @@ dedalus pipeline -i <dump.xml.bz2> -o <output-dir> [OPTIONS]
 |------|-------------|---------|
 | `-i, --input` | Path to the Wikipedia dump (`.xml.bz2`) | Required |
 | `-o, --output` | Output directory | Required |
-| `--shard-count <N>` | Directories the JSON blobs are spread across | `1000` |
 | `--limit <N>` | Stop after this many pages (for testing) | None |
 | `--checkpoint-interval <N>` | Pages per extraction chunk; a checkpoint is saved after each | `10000` |
 | `--resume` | Resume extraction from the last checkpoint | Off |
@@ -102,7 +101,7 @@ The pipeline always replaces the DuckDB file, since it has just rewritten the CS
 dedalus extract -i <dump.xml.bz2> -o <output-dir> [OPTIONS]
 ```
 
-Takes the same extraction flags as `pipeline` (`--shard-count`, `--limit`, `--checkpoint-interval`, `--resume`, `--no-cache`, `--clean`, `--multistream-index`), plus `--dry-run`, which writes nothing.
+Takes the same extraction flags as `pipeline` (`--limit`, `--checkpoint-interval`, `--resume`, `--no-cache`, `--clean`, `--multistream-index`), plus `--dry-run`, which writes nothing.
 
 Extraction writes one file per CSV type (`nodes.csv`, `edges.csv`, ...), with rows in dump order, so two runs over the same dump write the same bytes.
 It reads the dump in chunks of `--checkpoint-interval` pages.
@@ -144,7 +143,7 @@ A failed load keeps the previous database.
 
 ### `stats`: Output Statistics
 
-Shows CSV file sizes, blob counts, the DuckDB file size and total disk usage.
+Shows CSV file sizes, the size of `content.jsonl`, the DuckDB file size and total disk usage.
 
 ```bash
 dedalus stats -o <output-dir>
@@ -184,18 +183,18 @@ dedalus tui
 
 ```bash
 # Full pipeline
-dedalus pipeline -i enwiki-multistream.xml.bz2 -o out/ -v
+dedalus pipeline -i enwiki-multistream.xml.bz2 -o output/ -v
 
 # CSVs only, no DuckDB
-dedalus pipeline -i enwiki-multistream.xml.bz2 -o out/ --no-load -v
+dedalus pipeline -i enwiki-multistream.xml.bz2 -o output/ --no-load -v
 
 # Step by step
-dedalus extract -i enwiki-multistream.xml.bz2 -o out/ -v
-dedalus analytics -o out/
-dedalus load -o out/ --clean
+dedalus extract -i enwiki-multistream.xml.bz2 -o output/ -v
+dedalus analytics -o output/
+dedalus load -o output/ --clean
 
 # Resume an interrupted extraction
-dedalus extract -i enwiki-multistream.xml.bz2 -o out/ --resume -v
+dedalus extract -i enwiki-multistream.xml.bz2 -o output/ --resume -v
 ```
 
 ## Output Format
@@ -210,13 +209,11 @@ output/
 ├── article_images.csv          # Article-to-image rows
 ├── external_link_nodes.csv     # External link nodes (deduplicated)
 ├── article_external_links.csv  # Article-to-external-link rows
+├── content.jsonl               # Article content, one JSON object per line
 ├── analytics.csv               # id, pagerank, community, degree
 ├── wikipedia.duckdb            # All of the above as DuckDB tables
 ├── index.cache                 # Cached title-to-id index
-├── checkpoint.bin              # Resume state, removed when extraction completes
-└── blobs/
-    ├── 000/{id}.json           # Article content
-    └── ...
+└── checkpoint.bin              # Resume state, removed when extraction completes
 ```
 
 The CSV headers use a typed-column style (`id:ID`, `:START_ID`, `:TYPE`).
@@ -232,6 +229,7 @@ A link target or category name written either way resolves to the same entry.
 | `categories`, `article_categories` | `id`, `name`; `article_id`, `category_id` |
 | `images`, `article_images` | `id`, `filename`; `article_id`, `image_id` |
 | `external_links`, `article_external_links` | `id`, `url`; `article_id`, `link_id` |
+| `article_content` | `id`, `title`, `abstract_text`, `categories`, `infoboxes`, `sections`, `timestamp`, `is_disambiguation` |
 | `analytics` | `id`, `pagerank`, `community`, `degree` |
 
 ```sql
@@ -254,9 +252,9 @@ GROUP BY a.title ORDER BY size DESC LIMIT 10;
 
 A community is identified by the page id of one of its articles.
 
-### JSON Blobs
+### Article Content
 
-Each article gets a JSON blob at `blobs/{id % shard_count}/{id}.json`:
+Each article is one line of `content.jsonl`, in dump order (shown here spread over several lines):
 
 ```json
 {
@@ -272,6 +270,8 @@ Each article gets a JSON blob at `blobs/{id % shard_count}/{id}.json`:
 ```
 
 Empty lists and a false `is_disambiguation` are left out of the file.
+In `article_content` they come back as empty lists and `false`.
+`SELECT * FROM article_content WHERE id = 12345` finds one article.
 
 ## Resources
 

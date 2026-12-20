@@ -1,5 +1,5 @@
 //! Extraction checkpoints, saved after each chunk is flushed.
-//! Resuming truncates each CSV to its recorded length, then continues from the
+//! Resuming truncates each CSV and `content.jsonl` to its recorded length, then continues from the
 //! `ResumePoint`, so no page is skipped or written twice.
 
 use crate::atomic_file::write_atomically;
@@ -40,17 +40,11 @@ pub struct RunIdentity {
     pub input_mtime: u64,
     pub input_size: u64,
     pub output_dir: String,
-    pub shard_count: u32,
     pub multistream: bool,
 }
 
 impl RunIdentity {
-    pub fn of(
-        input_path: &str,
-        output_dir: &str,
-        shard_count: u32,
-        multistream: bool,
-    ) -> Result<Self> {
+    pub fn of(input_path: &str, output_dir: &str, multistream: bool) -> Result<Self> {
         let metadata = fs::metadata(input_path)
             .with_context(|| format!("Failed to get metadata for: {}", input_path))?;
         let input_mtime = metadata
@@ -64,7 +58,6 @@ impl RunIdentity {
             input_mtime,
             input_size: metadata.len(),
             output_dir: output_dir.to_string(),
-            shard_count,
             multistream,
         })
     }
@@ -77,6 +70,7 @@ pub struct Checkpoint {
     pub resume_point: ResumePoint,
     /// Counted from the start of the dump, for `--limit`.
     pub pages_read: u64,
+    /// The eight CSVs and `content.jsonl`.
     pub file_lengths: Vec<(String, u64)>,
     pub stats: CheckpointStats,
 }
@@ -204,8 +198,8 @@ mod tests {
         path
     }
 
-    fn identity(input: &Path, output: &str, shard_count: u32) -> RunIdentity {
-        RunIdentity::of(input.to_str().unwrap(), output, shard_count, false).unwrap()
+    fn identity(input: &Path, output: &str) -> RunIdentity {
+        RunIdentity::of(input.to_str().unwrap(), output, false).unwrap()
     }
 
     fn save_sample(id: &RunIdentity, stats: &ExtractionStats) {
@@ -229,7 +223,7 @@ mod tests {
     fn load_if_valid_returns_none_when_no_checkpoint() {
         let dir = TempDir::new().unwrap();
         let input_path = create_test_input(&dir);
-        let id = identity(&input_path, dir.path().to_str().unwrap(), 1000);
+        let id = identity(&input_path, dir.path().to_str().unwrap());
         assert!(load_if_valid(&id).unwrap().is_none());
     }
 
@@ -237,7 +231,7 @@ mod tests {
     fn checkpoint_manager_save_and_load() {
         let dir = TempDir::new().unwrap();
         let input_path = create_test_input(&dir);
-        let id = identity(&input_path, dir.path().to_str().unwrap(), 1000);
+        let id = identity(&input_path, dir.path().to_str().unwrap());
 
         let stats = ExtractionStats::new();
         stats.inc_articles();
@@ -258,30 +252,13 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let input_path = create_test_input(&dir);
         let output_dir = dir.path().to_str().unwrap();
-        save_sample(
-            &identity(&input_path, output_dir, 1000),
-            &ExtractionStats::new(),
-        );
+        save_sample(&identity(&input_path, output_dir), &ExtractionStats::new());
 
         // A different size is caught even within the same mtime second.
         let mut file = File::create(&input_path).unwrap();
         writeln!(file, "modified content that is longer").unwrap();
 
-        let id = identity(&input_path, output_dir, 1000);
-        assert!(load_if_valid(&id).unwrap().is_none());
-    }
-
-    #[test]
-    fn checkpoint_invalidated_by_shard_count_change() {
-        let dir = TempDir::new().unwrap();
-        let input_path = create_test_input(&dir);
-        let output_dir = dir.path().to_str().unwrap();
-        save_sample(
-            &identity(&input_path, output_dir, 1000),
-            &ExtractionStats::new(),
-        );
-
-        let id = identity(&input_path, output_dir, 500);
+        let id = identity(&input_path, output_dir);
         assert!(load_if_valid(&id).unwrap().is_none());
     }
 
@@ -290,12 +267,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let input_path = create_test_input(&dir);
         let output_dir = dir.path().to_str().unwrap();
-        save_sample(
-            &identity(&input_path, output_dir, 1000),
-            &ExtractionStats::new(),
-        );
+        save_sample(&identity(&input_path, output_dir), &ExtractionStats::new());
 
-        let mut id = identity(&input_path, output_dir, 1000);
+        let mut id = identity(&input_path, output_dir);
         id.multistream = true;
         assert!(load_if_valid(&id).unwrap().is_none());
     }
@@ -305,10 +279,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let input_path = create_test_input(&dir);
         let output_dir = dir.path().to_str().unwrap();
-        save_sample(
-            &identity(&input_path, output_dir, 1000),
-            &ExtractionStats::new(),
-        );
+        save_sample(&identity(&input_path, output_dir), &ExtractionStats::new());
 
         let path = checkpoint_path(output_dir);
         assert!(path.exists());
@@ -334,7 +305,7 @@ mod tests {
         let mut file = File::create(&checkpoint_file).unwrap();
         file.write_all(b"not valid postcard").unwrap();
 
-        let id = identity(&input_path, output_dir, 1000);
+        let id = identity(&input_path, output_dir);
         assert!(load_if_valid(&id).unwrap().is_none());
     }
 }
