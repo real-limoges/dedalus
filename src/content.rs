@@ -1,6 +1,6 @@
 //! Regex-based text extraction from Wikipedia article wikitext.
 
-use crate::title::normalize_title;
+use crate::title::{is_namespace_link, normalize_title};
 use memchr::memchr2;
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -54,6 +54,15 @@ pub fn link_targets(text: &str) -> impl Iterator<Item = (usize, &str)> {
     LINK_REGEX
         .find_iter(text)
         .map(|m| (m.start(), up_to_pipe_or_bracket(m.as_str(), 2)))
+}
+
+/// The byte offset and canonical title of each link to an article, in text order.
+/// Links into `File:`, `Category:` and the other non-article namespaces are left out.
+pub fn article_links(text: &str) -> impl Iterator<Item = (usize, Cow<'_, str>)> {
+    link_targets(text).filter_map(|(start, raw)| {
+        let title = normalize_title(raw);
+        (!title.is_empty() && !is_namespace_link(&title)).then_some((start, title))
+    })
 }
 
 static HTML_COMMENT_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
@@ -307,6 +316,14 @@ fn strip_templates(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn article_links_are_canonical_and_skip_namespaces() {
+        let text = "[[c++]] [[OCaml#History|OCaml]] [[File:Ferris.svg|20px]] \
+                    [[:Category:Languages]] [[ ]]";
+        let titles: Vec<String> = article_links(text).map(|(_, t)| t.into_owned()).collect();
+        assert_eq!(titles, ["C++", "OCaml"]);
+    }
 
     #[test]
     fn category_simple() {

@@ -227,6 +227,11 @@ fn done_message(operation: Operation, outcome: Outcome) -> String {
             "Analytics completed successfully; results in {}",
             crate::analytics::ANALYTICS_FILE
         ),
+        (Outcome::Completed, Operation::Infoboxes) => format!(
+            "Infoboxes flattened into {} and {}",
+            crate::infobox_tables::INFOBOX_FIELDS_FILE,
+            crate::infobox_tables::INFOBOX_TARGETS_FILE
+        ),
         (Outcome::Completed, Operation::Load) => "DuckDB load completed successfully".to_string(),
     }
 }

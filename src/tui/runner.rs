@@ -102,6 +102,15 @@ pub fn start_operation(app: &mut App) {
                 crate::analytics::run_analytics(&config).map(|_stats| ())
             });
         }
+        Operation::Infoboxes => {
+            let config = crate::infobox_tables::InfoboxConfig {
+                input: app.infobox_config.input.clone(),
+                output_dir: app.infobox_config.output.clone(),
+            };
+            spawn_worker(done, error, move || {
+                crate::infobox_tables::run_infoboxes(&config).map(|_stats| ())
+            });
+        }
         Operation::Load => {
             let config = crate::load::LoadConfig {
                 output_dir: app.load_config.output.clone(),

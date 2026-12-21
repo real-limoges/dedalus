@@ -53,6 +53,7 @@ fn draw_config(f: &mut Frame, app: &App) {
         Operation::Extract => draw_extract_form(f, app, chunks[1]),
         Operation::Load => draw_load_form(f, app, chunks[1]),
         Operation::Analytics => draw_analytics_form(f, app, chunks[1]),
+        Operation::Infoboxes => draw_infobox_form(f, app, chunks[1]),
     }
 
     let status_text = if let Some(ref err) = app.error_message {
@@ -177,6 +178,28 @@ fn draw_analytics_form(f: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
     let title = format!(" Analytics Settings ({} fields) ", items.len());
+    let list = List::new(items).block(Block::default().borders(Borders::ALL).title(title));
+    f.render_widget(list, area);
+}
+
+fn draw_infobox_form(f: &mut Frame, app: &App, area: Rect) {
+    let cfg = &app.infobox_config;
+    let items: Vec<ListItem> = INFOBOX_FIELDS
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            let selected = i == app.field_index;
+            match field {
+                InfoboxField::Input => {
+                    field_line("Input dump:", &cfg.input, selected, false, false)
+                }
+                InfoboxField::Output => {
+                    field_line("Output dir:", &cfg.output, selected, false, false)
+                }
+            }
+        })
+        .collect();
+    let title = format!(" Infobox Settings ({} fields) ", items.len());
     let list = List::new(items).block(Block::default().borders(Borders::ALL).title(title));
     f.render_widget(list, area);
 }

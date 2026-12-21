@@ -5,7 +5,9 @@
 //! 1. [`index`]: title-to-ID map and redirect table, built without reading article text.
 //! 2. [`extract`]: articles in parallel into CSV files and `content.jsonl`.
 //! 3. [`analytics`]: PageRank, label-propagation communities and degree into `analytics.csv`.
-//! 4. [`load`]: the CSVs, `content.jsonl` and `analytics.csv` into one DuckDB file.
+//! 4. [`infobox_tables`]: infoboxes from `content.jsonl` into `infobox_fields.csv` and
+//!    `infobox_field_targets.csv`, link targets resolved through the title index.
+//! 5. [`load`]: the CSVs, `content.jsonl` and `analytics.csv` into one DuckDB file.
 
 pub mod analytics;
 pub mod atomic_file;
@@ -18,6 +20,7 @@ pub mod download;
 pub mod extract;
 pub mod index;
 pub mod infobox;
+pub mod infobox_tables;
 pub mod load;
 pub mod models;
 pub mod multistream;

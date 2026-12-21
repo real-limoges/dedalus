@@ -5,10 +5,12 @@
 use bzip2::Compression;
 use bzip2::write::BzEncoder;
 use dedalus::analytics::{self, AnalyticsConfig};
+use dedalus::cache;
 use dedalus::checkpoint::{self, CheckpointManager, ResumePoint, RunIdentity};
 use dedalus::csv_util::CsvType;
 use dedalus::extract::{ExtractionConfig, run_extraction};
 use dedalus::index::WikiIndex;
+use dedalus::infobox_tables::{self, INFOBOX_FIELDS_FILE, INFOBOX_TARGETS_FILE, InfoboxConfig};
 use dedalus::load::{self, LoadConfig};
 use dedalus::models::{ArticleBlob, PageType};
 use dedalus::parser::WikiReader;
@@ -104,6 +106,48 @@ Some refs.
             </revision>
         </page>
     </mediawiki>"#
+}
+
+/// Rust has two infoboxes; its links hit a plain title, a piped one, an anchor,
+/// a redirect, a file, and two pages that are not in the dump.
+fn infobox_xml() -> String {
+    let page = |id: u32, title: &str, text: &str| {
+        format!(
+            "<page><title>{title}</title><ns>0</ns><id>{id}</id><revision><id>{id}00</id>\
+             <timestamp>2024-01-0{id}T00:00:00Z</timestamp><text>{text}</text></revision></page>"
+        )
+    };
+    let rust = "{{Infobox programming language\n\
+                | name = Rust\n\
+                | influenced_by = {{plainlist|\n\
+                * [[C++]]\n\
+                * [[Haskell (programming language)|Haskell]]\n\
+                * [[OCaml#History|OCaml]]\n\
+                * [[ML language]]\n\
+                * [[File:Ferris.svg|20px]]\n\
+                }}\n\
+                | Designed by = [[Graydon Hoare|Graydon {{nowrap|Hoare}}]]\n\
+                }}\n\
+                {{Infobox software\n\
+                | developer = [[Mozilla]]\n\
+                }}\n\
+                Rust is a language.";
+    let redirect = "<page><title>ML language</title><ns>0</ns><id>6</id>\
+                    <redirect title=\"ML (programming language)\" />\
+                    <revision><id>600</id><timestamp>2024-01-06T00:00:00Z</timestamp>\
+                    <text>#REDIRECT [[ML (programming language)]]</text></revision></page>";
+    format!(
+        "<mediawiki>{}{}{}{}{}{redirect}</mediawiki>",
+        page(1, "Rust (programming language)", rust),
+        page(2, "C++", "C++ is a language."),
+        page(
+            3,
+            "Haskell (programming language)",
+            "Haskell is a language."
+        ),
+        page(4, "OCaml", "OCaml is a language."),
+        page(5, "ML (programming language)", "ML is a language."),
+    )
 }
 
 fn make_config<'a>(
@@ -917,4 +961,76 @@ fn extraction_round_trips_into_duckdb() {
         .query_row("SELECT sum(pagerank) FROM analytics", [], |row| row.get(0))
         .unwrap();
     assert!((rank_sum - 1.0).abs() < 1e-9, "ranks sum to {rank_sum}");
+}
+
+#[test]
+fn infoboxes_round_trip_into_duckdb() {
+    let tmp = create_bz2_xml(&infobox_xml());
+    let input = tmp.path().to_str().unwrap();
+    let index = WikiIndex::build(input).unwrap();
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().to_str().unwrap();
+    cache::save_index(&index, input, out).unwrap();
+
+    run_extraction(&make_config(input, out, &index, None, false)).unwrap();
+    let stats = infobox_tables::run_infoboxes(&InfoboxConfig {
+        input: input.to_string(),
+        output_dir: out.to_string(),
+    })
+    .unwrap();
+    assert_eq!(stats.field_rows, 4);
+    let load_stats = load::run_load(&LoadConfig::new(out)).unwrap();
+
+    let db = duckdb::Connection::open(&load_stats.db_path).unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT t.box_idx || ' ' || f.infobox_type || ' ' || t.key || ' ' || t.ord || ' ' \
+                    || t.target_title || ' ' || coalesce(t.dst::VARCHAR, 'NULL') \
+             FROM infobox_field_targets t \
+             JOIN infobox_fields f USING (article_id, box_idx, field_idx) \
+             ORDER BY t.box_idx, t.key, t.ord",
+        )
+        .unwrap();
+    let rows: Vec<String> = stmt
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "0 programming language designed_by 0 Graydon Hoare NULL",
+            "0 programming language influenced_by 0 C++ 2",
+            "0 programming language influenced_by 1 Haskell (programming language) 3",
+            "0 programming language influenced_by 2 OCaml 4",
+            "0 programming language influenced_by 3 ML language 5",
+            "1 software developer 0 Mozilla NULL",
+        ]
+    );
+    let meta_rows: i64 = db
+        .query_row("SELECT count(*) FROM article_meta", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(meta_rows, 5, "one per article with text");
+}
+
+#[test]
+fn a_fresh_extraction_removes_stale_infobox_csvs() {
+    let tmp = create_bz2_xml(sample_xml());
+    let input = tmp.path().to_str().unwrap();
+    let index = WikiIndex::build(input).unwrap();
+    let dir = TempDir::new().unwrap();
+    for name in [INFOBOX_FIELDS_FILE, INFOBOX_TARGETS_FILE] {
+        std::fs::write(dir.path().join(name), "stale\n").unwrap();
+    }
+    run_extraction(&make_config(
+        input,
+        dir.path().to_str().unwrap(),
+        &index,
+        None,
+        false,
+    ))
+    .unwrap();
+    for name in [INFOBOX_FIELDS_FILE, INFOBOX_TARGETS_FILE] {
+        assert!(!dir.path().join(name).exists(), "{name} survived");
+    }
 }

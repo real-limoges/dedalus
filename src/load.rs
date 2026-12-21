@@ -1,4 +1,5 @@
-//! Load pass: one DuckDB table per CSV and one for `content.jsonl`, with explicit column types so
+//! Load pass: one DuckDB table per CSV and one for `content.jsonl`, plus the
+//! `article_meta` view, with explicit column types so
 //! the typed headers (`id:ID`, `:START_ID`) are not parsed.
 //!
 //! Built in `<db>.tmp` and renamed, so a failed build keeps the old database.
@@ -6,6 +7,7 @@
 
 use crate::analytics::ANALYTICS_FILE;
 use crate::csv_util::{self, CsvType};
+use crate::infobox_tables::{INFOBOX_FIELDS_FILE, INFOBOX_TARGETS_FILE};
 use crate::models::CONTENT_FILE;
 use anyhow::{Context, Result, bail};
 use duckdb::Connection;
@@ -13,6 +15,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tracing::info;
+
+/// `article_content` already holds both columns, so `article_meta` is a view, not a copy.
+const ARTICLE_META_VIEW: &str = "CREATE VIEW article_meta AS \
+    SELECT id AS article_id, timestamp, is_disambiguation FROM article_content;";
 
 /// Relative to the output directory.
 pub const DEFAULT_DB_FILE: &str = "wikipedia.duckdb";
@@ -149,6 +155,34 @@ fn content_spec() -> TableSpec {
     }
 }
 
+/// An empty CSV field reads as NULL, so the text columns that can be empty go back to `''`.
+fn infobox_specs() -> [TableSpec; 2] {
+    [
+        TableSpec {
+            name: "infobox_fields",
+            file: INFOBOX_FIELDS_FILE.to_string(),
+            format: SourceFormat::Csv,
+            columns: "{'article_id': 'UINTEGER', 'box_idx': 'USMALLINT', \
+                      'field_idx': 'USMALLINT', \
+                      'infobox_type': 'VARCHAR', 'infobox_type_raw': 'VARCHAR', \
+                      'key': 'VARCHAR', 'key_raw': 'VARCHAR', 'value': 'VARCHAR'}",
+            select: "article_id, box_idx, field_idx, coalesce(infobox_type, '') AS infobox_type, \
+                     infobox_type_raw, coalesce(key, '') AS key, key_raw, \
+                     coalesce(value, '') AS value",
+        },
+        TableSpec {
+            name: "infobox_field_targets",
+            file: INFOBOX_TARGETS_FILE.to_string(),
+            format: SourceFormat::Csv,
+            columns: "{'article_id': 'UINTEGER', 'box_idx': 'USMALLINT', \
+                      'field_idx': 'USMALLINT', 'key': 'VARCHAR', \
+                      'ord': 'USMALLINT', 'target_title': 'VARCHAR', 'dst': 'UINTEGER'}",
+            select: "article_id, box_idx, field_idx, coalesce(key, '') AS key, ord, \
+                     target_title, dst",
+        },
+    ]
+}
+
 fn source_sql(spec: &TableSpec, path: &Path) -> String {
     let path = sql_string(&path.to_string_lossy());
     match spec.format {
@@ -181,6 +215,16 @@ pub fn run_load(config: &LoadConfig) -> Result<LoadStats> {
         if !path.is_file() {
             bail!("Missing {}; run 'dedalus extract' first", path.display());
         }
+    }
+    let fields = Path::new(output_dir).join(INFOBOX_FIELDS_FILE).is_file();
+    let targets = Path::new(output_dir).join(INFOBOX_TARGETS_FILE).is_file();
+    match (fields, targets) {
+        (true, true) => specs.extend(infobox_specs()),
+        (false, false) => info!("No infobox CSVs; loading without the infobox tables"),
+        (true, false) | (false, true) => bail!(
+            "Only one of {INFOBOX_FIELDS_FILE} and {INFOBOX_TARGETS_FILE} is in {output_dir}; \
+             run 'dedalus infoboxes' again"
+        ),
     }
     if Path::new(output_dir).join(ANALYTICS_FILE).is_file() {
         specs.push(analytics_spec());
@@ -236,6 +280,7 @@ fn build_database(
             })?;
         tables.push((spec.name, rows as u64));
     }
+    conn.execute_batch(ARTICLE_META_VIEW)?;
     conn.execute_batch("CHECKPOINT;")?;
     conn.close().map_err(|(_, e)| e)?;
     Ok(tables)
@@ -331,6 +376,73 @@ mod tests {
             vec!["LINKS_TO", "SEE_ALSO"]
         );
         assert!(!with_suffix(&stats.db_path, ".tmp").exists());
+    }
+
+    fn write_infobox_csvs(dir: &Path) {
+        std::fs::write(
+            dir.join(INFOBOX_FIELDS_FILE),
+            "article_id:int,box_idx:int,field_idx:int,infobox_type,infobox_type_raw,key,key_raw,value\n\
+             1,0,0,programming language,Infobox programming language,influenced_by,influenced by,\
+             \"{{plainlist|\n* [[C++]]\n}}\"\n\
+             1,0,1,programming language,Infobox programming language,logo,logo,\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(INFOBOX_TARGETS_FILE),
+            "article_id:int,box_idx:int,field_idx:int,key,ord:int,target_title,dst:int\n\
+             1,0,0,influenced_by,0,C++,2\n\
+             1,0,0,influenced_by,1,Graydon Hoare,\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn infobox_tables_and_article_meta_load() {
+        let dir = TempDir::new().unwrap();
+        write_merged_csvs(dir.path());
+        write_infobox_csvs(dir.path());
+        let config = config_for(&dir);
+        run_load(&config).unwrap();
+
+        let conn = Connection::open(config.resolved_db_path()).unwrap();
+        let (plainlist, logo): (String, String) = conn
+            .query_row(
+                "SELECT max(value) FILTER (key = 'influenced_by'), \
+                        max(value) FILTER (key = 'logo') FROM infobox_fields",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(plainlist, "{{plainlist|\n* [[C++]]\n}}");
+        assert_eq!(logo, "");
+        let red_links: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM infobox_field_targets WHERE dst IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(red_links, 1);
+        let disambiguation: bool = conn
+            .query_row(
+                "SELECT is_disambiguation FROM article_meta WHERE article_id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(disambiguation);
+    }
+
+    #[test]
+    fn load_refuses_half_of_the_infobox_pair() {
+        let dir = TempDir::new().unwrap();
+        write_merged_csvs(dir.path());
+        write_infobox_csvs(dir.path());
+        std::fs::remove_file(dir.path().join(INFOBOX_TARGETS_FILE)).unwrap();
+        let config = config_for(&dir);
+        let err = run_load(&config).unwrap_err();
+        assert!(format!("{err:#}").contains("Only one of"), "{err:#}");
+        assert!(!config.resolved_db_path().exists());
     }
 
     #[test]

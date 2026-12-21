@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Dedalus is a Rust pipeline that turns a compressed Wikipedia XML dump (`.xml.bz2`) into graph data.
 It writes nodes, edges, categories, images and external links as CSV files, and article content as one JSON line per article in `content.jsonl`.
-It computes PageRank, label-propagation communities and degree into `analytics.csv`, and loads all of it into a single DuckDB file.
+It computes PageRank, label-propagation communities and degree into `analytics.csv`, flattens infoboxes into two infobox CSVs, and loads all of it into a single DuckDB file.
 With a multistream dump and its index file, both the indexing and extraction passes decompress and parse bz2 streams in parallel across every core.
 
 ## Build & Optimization
@@ -74,7 +74,7 @@ The binary uses `mimalloc` as the global allocator.
 
 ## Running
 
-Subcommands: `download`, `extract`, `analytics`, `load`, `pipeline`, `stats`, and `tui`.
+Subcommands: `download`, `extract`, `analytics`, `infoboxes`, `load`, `pipeline`, `stats`, and `tui`.
 
 ### Download
 
@@ -87,7 +87,7 @@ Each file resumes from `<name>.part` and gets its final, dated name only once it
 
 ### Pipeline (Recommended)
 
-Runs extract, then analytics, then the DuckDB load.
+Runs extract, then analytics, then infoboxes, then the DuckDB load.
 
 ```bash
 dedalus pipeline -i <path-to-dump.xml.bz2> -o <output-directory>
@@ -102,6 +102,7 @@ dedalus pipeline -i <path-to-dump.xml.bz2> -o <output-directory>
 - `--no-cache`: rebuild the index instead of loading `index.cache`
 - `--clean`: clear existing checkpoint and outputs first
 - `--no-analytics`: skip analytics
+- `--no-infoboxes`: skip the infobox pass
 - `--no-load`: skip the DuckDB load
 - `--db-path`: DuckDB file, relative to the output directory (default `wikipedia.duckdb`); always replaced by `pipeline`
 - `--multistream-index`: multistream index file (auto-detected from the dump's name)
@@ -123,6 +124,17 @@ dedalus analytics -o <output-directory> [--pagerank-iterations 20] [--damping 0.
 Needs the CSVs from extract.
 Builds a CSR graph from LINKS_TO edges only, computes PageRank, label propagation and in plus out degree, and writes `analytics.csv` (`id:ID`, `pagerank:double`, `community:long`, `degree:int`).
 
+### Infoboxes
+
+```bash
+dedalus infoboxes -i <path-to-dump.xml.bz2> -o <output-directory>
+```
+
+Needs `content.jsonl`, `nodes.csv` and `index.cache` from extract; `-i` must name the dump exactly as `extract` was given it, since the cache is checked against it.
+Writes `infobox_fields.csv` (one row per field, with `box_idx` and `field_idx` positions and normalized type and key) and `infobox_field_targets.csv` (one row per article link in a field value, `dst` resolved through redirects, or empty when the target is not an article).
+Each CSV is written atomically from its own read of `content.jsonl`, in line order, so the output is byte-identical at any thread count.
+Any extraction, fresh or resumed, deletes both CSVs and `analytics.csv`.
+
 ### Load
 
 ```bash
@@ -130,13 +142,13 @@ dedalus load -o <output-directory> [--db-path wikipedia.duckdb] [--clean]
 ```
 
 Needs the CSVs from extract.
-Creates one DuckDB table per CSV (`articles`, `links`, `categories`, `article_categories`, `images`, `article_images`, `external_links`, `article_external_links`), `article_content` from `content.jsonl`, and `analytics` when `analytics.csv` exists.
+Creates one DuckDB table per CSV (`articles`, `links`, `categories`, `article_categories`, `images`, `article_images`, `external_links`, `article_external_links`), `article_content` from `content.jsonl`, `infobox_fields` and `infobox_field_targets` when both infobox CSVs exist (refusing when only one does), `analytics` when `analytics.csv` exists, and the `article_meta` view (`article_id`, `timestamp`, `is_disambiguation`) over `article_content`.
 Refuses to replace an existing database without `--clean`.
 
 ### Stats and TUI
 
 `dedalus stats -o <dir>` shows CSV sizes, the size of `content.jsonl`, the DuckDB file size and total disk usage.
-`dedalus tui` opens a form per operation (Extract, Analytics, Load) with live stats and a scrolling log.
+`dedalus tui` opens a form per operation (Extract, Analytics, Infoboxes, Load) with live stats and a scrolling log.
 
 ### Global Flags
 
@@ -157,6 +169,7 @@ dedalus pipeline -i enwiki-latest-pages-articles-multistream.xml.bz2 -o output/ 
 # Step by step
 dedalus extract -i enwiki-latest-pages-articles-multistream.xml.bz2 -o output/ -v
 dedalus analytics -o output/
+dedalus infoboxes -i enwiki-latest-pages-articles-multistream.xml.bz2 -o output/
 dedalus load -o output/ --clean
 
 # Resume an interrupted extraction
@@ -173,7 +186,8 @@ dedalus extract -i enwiki-latest-pages-articles-multistream.xml.bz2 -o output/ -
    One writer appends the rows in dump order; chunk N is written while chunk N+1 is processed and chunk N+2 is read.
    After each chunk is written, every CSV is flushed and a checkpoint is saved.
 3. **Analytics** (`analytics.rs`): CSR graph, PageRank, label propagation, degree, written to `analytics.csv`.
-4. **Load** (`load.rs`): copies the CSVs and `analytics.csv` into DuckDB.
+4. **Infoboxes** (`infobox_tables.rs`): reads `content.jsonl` and writes `infobox_fields.csv` and `infobox_field_targets.csv`.
+5. **Load** (`load.rs`): copies the CSVs, `content.jsonl` and `analytics.csv` into DuckDB.
 
 The CSVs are the hand-off between passes; the DuckDB file is a queryable copy of them.
 
@@ -190,19 +204,20 @@ The CSVs are the hand-off between passes; the DuckDB file is a queryable copy of
   `resolve_id` normalizes the title and makes at most two hash lookups; `resolve_canonical` skips the normalizing for a title already in canonical form.
 - **`extract.rs`**: `extract_article` (one page into `ArticleRows` and a blob, pure), `process_chunk` (a chunk's rows and serialized blobs, in dump order), `OutputFiles` (the one writer, which also appends each blob to `content.jsonl`; `EntityFiles` dedupes category, image and external link nodes with an `FxHashSet`), `write_chunk` (appends, counts, flushes, saves the checkpoint), `PageSource` (sequential or multistream chunks), `run_extraction_with_stats` (returns `ExtractionEnd::Completed` or `Cancelled`), and `run_extract_job`, the shared entry point for the CLI and the TUI.
   Outputs `nodes`, `edges` (LINKS_TO or SEE_ALSO), `categories`, `article_categories`, `image_nodes`, `article_images`, `external_link_nodes`, `article_external_links` (each `.csv`) and `content.jsonl`.
-  A fresh run overwrites the CSVs and removes an old `analytics.csv`.
+  A fresh run overwrites the CSVs, and any run that writes removes `analytics.csv` and the infobox CSVs (`remove_stale_derived`).
 - **`checkpoint.rs`**: `Checkpoint` holds the `RunIdentity` (input path, mtime, size, output dir, reading mode), a `ResumePoint` (`AfterPages` for sequential dumps, `AfterStreams` for multistream), pages read, the byte length of each CSV and of `content.jsonl`, and stats.
   On resume each CSV and `content.jsonl` is truncated back to its recorded length.
 - **`atomic_file.rs`**: `write_atomically` writes `<path>.tmp`, flushes, syncs and renames.
 - **`csv_util.rs`**: `CsvType` (`base_name`, `header`, `file_name`) and `require_csvs`, which analytics and load call first.
 - **`analytics.rs`**: two-pass CSR build over LINKS_TO edges (duplicate node ids and edges to unknown pages are skipped and counted), PageRank in f64 with the rank of pages without outgoing links spread evenly, parallel synchronous label propagation (each node also votes for its own label, ties go to the smallest, every pass logs how many labels changed), degree, `analytics.csv`.
-- **`load.rs`**: DuckDB `read_csv` per table with explicit column types; built in `<db>.tmp` and renamed.
-- **`content.rs`**: regex and bracket-matching wikitext extraction: `extract_abstract` (lead section as plain text), `extract_sections`, `see_also_section_range` (ends at the next level-2 heading), `extract_categories`, `extract_images`, `extract_external_links`, `is_disambiguation`, `strip_templates`.
-- **`infobox.rs`**: brace-matching `{{Infobox ...}}` parser; fields split only at template and link depth zero.
+- **`infobox_tables.rs`**: `run_infoboxes` loads `index.cache` (refusing a missing or stale one) and the article ids from `nodes.csv`, then `write_rows` turns batches of `content.jsonl` lines into rows in parallel and writes them in line order through `write_atomically`; `field_rows` and `target_rows` build the rows, and `Resolver` keeps `dst` to ids in `nodes.csv`.
+- **`load.rs`**: DuckDB `read_csv` per table with explicit column types (`read_json` for `content.jsonl`), the infobox pair when both CSVs exist, and the `article_meta` view; built in `<db>.tmp` and renamed.
+- **`content.rs`**: regex and bracket-matching wikitext extraction: `article_links` (canonical article link titles, shared by `LINKS_TO` edges and infobox targets), `extract_abstract` (lead section as plain text), `extract_sections`, `see_also_section_range` (ends at the next level-2 heading), `extract_categories`, `extract_images`, `extract_external_links`, `is_disambiguation`, `strip_templates`.
+- **`infobox.rs`**: brace-matching `{{Infobox ...}}` parser; fields split only at template and link depth zero; `normalize_infobox_type` and `normalize_key`.
 - **`models.rs`**: `WikiPage`, `PageType`, `EdgeType`, `ArticleBlob` (empty fields skipped in JSON), `CONTENT_FILE`.
 - **`stats.rs`**: `ExtractionStats`, atomic counters with checkpoint round-tripping.
 - **`cache.rs`**: `index.cache` via `postcard`, validated against `CACHE_VERSION`, the input path, and the input's mtime and size.
-- **`config.rs`**: constants: `REDIRECT_MAX_DEPTH` (5), `CHECKPOINT_INTERVAL` (10000), `PAGES_PER_STREAM` (100), `CACHE_VERSION` (5), `CHECKPOINT_VERSION` (8), buffer sizes, `PAGERANK_ITERATIONS` (20), `PAGERANK_DAMPING` (0.85), `PAGERANK_EPSILON` (1e-6), `LABEL_PROPAGATION_MAX_ITERATIONS` (50).
+- **`config.rs`**: constants: `REDIRECT_MAX_DEPTH` (5), `CHECKPOINT_INTERVAL` (10000), `PAGES_PER_STREAM` (100), `INFOBOX_BATCH_LINES` (10000), `CACHE_VERSION` (5), `CHECKPOINT_VERSION` (8), buffer sizes, `PAGERANK_ITERATIONS` (20), `PAGERANK_DAMPING` (0.85), `PAGERANK_EPSILON` (1e-6), `LABEL_PROPAGATION_MAX_ITERATIONS` (50).
 - **`tui/`**: `ratatui` + `crossterm`.
   `mod.rs` runs the event loop and restores the terminal on exit and on panic; `app.rs` holds state and validation; `runner.rs` runs each operation on a worker thread that always reports completion, even after a panic; `ui.rs` draws forms, stats, the log and the done screen; `logging.rs` captures `tracing` output; `event.rs` polls input.
 
@@ -243,8 +258,8 @@ The CSVs are the hand-off between passes; the DuckDB file is a queryable copy of
 
 `just pre-push` must pass before committing; CI adds `just msrv` and `just smoke`.
 
-- **Unit tests**: inline in most modules (download, parser, multistream, title, index, extract, checkpoint, cache, atomic_file, stats, analytics, load, content, infobox, models, tui/ui).
-- **`tests/integration_test.rs`**: parsing, indexing, exact edges, blobs and abstracts, one file per CSV type, byte-identical runs, dump order, byte-identical crash and resume, exact limits, and a round trip from extract through analytics and load into DuckDB.
+- **Unit tests**: inline in most modules (download, parser, multistream, title, index, extract, checkpoint, cache, atomic_file, stats, analytics, load, content, infobox, infobox_tables, models, tui/app, tui/ui).
+- **`tests/integration_test.rs`**: parsing, indexing, exact edges, blobs and abstracts, one file per CSV type, byte-identical runs, dump order, byte-identical crash and resume, exact limits, a round trip from extract through analytics and load into DuckDB, and one from extract through infoboxes and load.
 
 ## Architecture Decisions
 

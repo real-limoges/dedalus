@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use dedalus::analytics::{AnalyticsConfig, AnalyticsStats};
 use dedalus::extract::{ExtractJob, run_extract_job};
+use dedalus::infobox_tables::{InfoboxConfig, InfoboxStats};
 use dedalus::load::{LoadConfig, LoadStats};
 use dedalus::stats::ExtractionStats;
 use std::fs;
@@ -40,6 +41,8 @@ enum Commands {
     Extract(ExtractArgs),
     /// Compute graph analytics (PageRank, communities, degree) into analytics.csv
     Analytics(AnalyticsArgs),
+    /// Flatten infoboxes from content.jsonl into infobox_fields.csv and infobox_field_targets.csv
+    Infoboxes(InfoboxesArgs),
     /// Load the CSVs and analytics.csv into a DuckDB database file
     Load(LoadArgs),
     /// Run the full pipeline: extract, analytics, load
@@ -120,6 +123,17 @@ struct AnalyticsArgs {
 }
 
 #[derive(Args)]
+struct InfoboxesArgs {
+    /// The dump index.cache was built from; the cache is checked against it
+    #[arg(short, long)]
+    input: String,
+
+    /// Output directory holding content.jsonl, nodes.csv and index.cache
+    #[arg(short, long)]
+    output: String,
+}
+
+#[derive(Args)]
 struct LoadArgs {
     /// Directory containing Dedalus CSV output files
     #[arg(short, long)]
@@ -167,6 +181,10 @@ struct PipelineArgs {
     /// Skip analytics computation
     #[arg(long)]
     no_analytics: bool,
+
+    /// Skip flattening infoboxes
+    #[arg(long)]
+    no_infoboxes: bool,
 
     /// Skip loading into DuckDB
     #[arg(long)]
@@ -292,6 +310,25 @@ fn print_analytics_stats(stats: &AnalyticsStats) {
     println!("Elapsed:          {:.2}s", stats.elapsed_secs);
 }
 
+fn run_infoboxes(args: InfoboxesArgs) -> Result<()> {
+    let config = InfoboxConfig {
+        input: args.input,
+        output_dir: args.output,
+    };
+    let stats = dedalus::infobox_tables::run_infoboxes(&config)?;
+
+    println!();
+    println!("=== Infobox Summary ===");
+    print_infobox_stats(&stats);
+    Ok(())
+}
+
+fn print_infobox_stats(stats: &InfoboxStats) {
+    println!("Field rows:   {}", stats.field_rows);
+    println!("Link targets: {}", stats.target_rows);
+    println!("Elapsed:      {:.1}s", stats.elapsed_secs);
+}
+
 fn run_load(args: LoadArgs) -> Result<()> {
     let config = LoadConfig {
         output_dir: args.output,
@@ -333,8 +370,11 @@ fn run_pipeline(args: PipelineArgs) -> Result<()> {
     println!("    Size: {}", format_size(dump_size));
     println!();
 
-    // Extract always runs; analytics and load unless skipped.
-    let step_count = 1 + u32::from(!args.no_analytics) + u32::from(!args.no_load);
+    // Extract always runs; analytics, infoboxes and load unless skipped.
+    let step_count = 1
+        + u32::from(!args.no_analytics)
+        + u32::from(!args.no_infoboxes)
+        + u32::from(!args.no_load);
 
     let mut step = 1;
     println!("==> Step {step}/{step_count}: Extracting Wikipedia dump...");
@@ -373,6 +413,25 @@ fn run_pipeline(args: PipelineArgs) -> Result<()> {
         println!(
             "    PageRank ({} iters), {} communities, {:.1}s",
             stats.pagerank_iterations_run, stats.communities_found, stats.elapsed_secs
+        );
+    }
+
+    if args.no_infoboxes {
+        println!();
+        println!("==> Skipping infoboxes (--no-infoboxes)");
+    } else {
+        step += 1;
+        println!();
+        println!("==> Step {step}/{step_count}: Flattening infoboxes...");
+        let config = InfoboxConfig {
+            input: args.input.clone(),
+            output_dir: args.output.clone(),
+        };
+        let stats =
+            dedalus::infobox_tables::run_infoboxes(&config).context("Infobox step failed")?;
+        println!(
+            "    {} fields, {} link targets, {:.1}s",
+            stats.field_rows, stats.target_rows, stats.elapsed_secs
         );
     }
 
@@ -533,6 +592,7 @@ fn main() -> ExitCode {
         Commands::Download(args) => run_download(args),
         Commands::Extract(args) => run_extract(args),
         Commands::Analytics(args) => run_analytics(args),
+        Commands::Infoboxes(args) => run_infoboxes(args),
         Commands::Load(args) => run_load(args),
         Commands::Pipeline(args) => run_pipeline(args),
         Commands::Stats(args) => run_stats(args),

@@ -28,6 +28,7 @@ pub enum Outcome {
 pub enum Operation {
     Extract,
     Analytics,
+    Infoboxes,
     Load,
 }
 
@@ -36,13 +37,19 @@ impl Operation {
         match self {
             Operation::Extract => "Extract",
             Operation::Analytics => "Analytics",
+            Operation::Infoboxes => "Infoboxes",
             Operation::Load => "Load",
         }
     }
 
     /// Tab order, which is pipeline order.
     pub fn all() -> &'static [Operation] {
-        &[Operation::Extract, Operation::Analytics, Operation::Load]
+        &[
+            Operation::Extract,
+            Operation::Analytics,
+            Operation::Infoboxes,
+            Operation::Load,
+        ]
     }
 }
 
@@ -63,6 +70,12 @@ pub enum AnalyticsField {
     Output,
     PageRankIterations,
     Damping,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InfoboxField {
+    Input,
+    Output,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,6 +101,8 @@ pub static ANALYTICS_FIELDS: &[AnalyticsField] = &[
     AnalyticsField::PageRankIterations,
     AnalyticsField::Damping,
 ];
+
+pub static INFOBOX_FIELDS: &[InfoboxField] = &[InfoboxField::Input, InfoboxField::Output];
 
 pub static LOAD_FIELDS: &[LoadField] = &[LoadField::Output, LoadField::DbPath, LoadField::Clean];
 
@@ -133,6 +148,20 @@ impl Default for AnalyticsConfigTui {
     }
 }
 
+pub struct InfoboxConfigTui {
+    pub input: String,
+    pub output: String,
+}
+
+impl Default for InfoboxConfigTui {
+    fn default() -> Self {
+        Self {
+            input: String::new(),
+            output: "output".to_string(),
+        }
+    }
+}
+
 pub struct LoadConfigTui {
     pub output: String,
     pub db_path: String,
@@ -156,6 +185,7 @@ pub struct App {
     pub extract_config: ExtractConfig,
     pub load_config: LoadConfigTui,
     pub analytics_config: AnalyticsConfigTui,
+    pub infobox_config: InfoboxConfigTui,
     pub status_message: String,
     pub error_message: Option<String>,
 
@@ -186,6 +216,7 @@ impl App {
             extract_config: ExtractConfig::default(),
             load_config: LoadConfigTui::default(),
             analytics_config: AnalyticsConfigTui::default(),
+            infobox_config: InfoboxConfigTui::default(),
             status_message: "Ready".to_string(),
             error_message: None,
 
@@ -210,6 +241,7 @@ impl App {
             Operation::Extract => EXTRACT_FIELDS.len(),
             Operation::Load => LOAD_FIELDS.len(),
             Operation::Analytics => ANALYTICS_FIELDS.len(),
+            Operation::Infoboxes => INFOBOX_FIELDS.len(),
         }
     }
 
@@ -224,6 +256,7 @@ impl App {
             ),
             Operation::Load => LOAD_FIELDS[self.field_index] == LoadField::Clean,
             Operation::Analytics => false,
+            Operation::Infoboxes => false,
         }
     }
 
@@ -244,6 +277,7 @@ impl App {
                 }
             }
             Operation::Analytics => {}
+            Operation::Infoboxes => {}
         }
     }
 
@@ -268,6 +302,10 @@ impl App {
                     Some(&mut self.analytics_config.pagerank_iterations)
                 }
                 AnalyticsField::Damping => Some(&mut self.analytics_config.damping),
+            },
+            Operation::Infoboxes => match INFOBOX_FIELDS[self.field_index] {
+                InfoboxField::Input => Some(&mut self.infobox_config.input),
+                InfoboxField::Output => Some(&mut self.infobox_config.output),
             },
         }
     }
@@ -308,6 +346,17 @@ impl App {
                 }
                 Ok(())
             }
+            Operation::Infoboxes => {
+                if self.infobox_config.input.is_empty() {
+                    return Err(
+                        "Input dump is required; index.cache is checked against it".to_string()
+                    );
+                }
+                if self.infobox_config.output.is_empty() {
+                    return Err("Output directory is required".to_string());
+                }
+                Ok(())
+            }
             Operation::Load => {
                 if self.load_config.output.is_empty() {
                     return Err("Output directory is required".to_string());
@@ -336,5 +385,14 @@ mod tests {
     fn extract_rejects_a_checkpoint_interval_of_zero() {
         assert!(extract_app("0").validate().is_err());
         assert!(extract_app("1").validate().is_ok());
+    }
+
+    #[test]
+    fn infoboxes_needs_an_input_dump() {
+        let mut app = App::new(Arc::new(Mutex::new(VecDeque::new())));
+        app.operation = Operation::Infoboxes;
+        assert!(app.validate().is_err());
+        app.infobox_config.input = "dump.xml.bz2".to_string();
+        assert!(app.validate().is_ok());
     }
 }

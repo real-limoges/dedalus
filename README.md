@@ -18,6 +18,9 @@ Wikipedia dump (.xml.bz2)
 [Analytics] ---> analytics.csv (PageRank, communities, degree)
     |
     v
+[Infoboxes] ---> infobox_fields.csv + infobox_field_targets.csv
+    |
+    v
 [Load]      ---> wikipedia.duckdb
 ```
 
@@ -27,7 +30,7 @@ Wikipedia dump (.xml.bz2)
 brew install duckdb            # the build links Homebrew's libduckdb
 cargo build --release
 
-# Run the full pipeline (extract -> analytics -> load)
+# Run the full pipeline (extract -> analytics -> infoboxes -> load)
 dedalus pipeline -i enwiki-latest-pages-articles-multistream.xml.bz2 -o output/ -v
 
 # Try a small slice first
@@ -73,7 +76,7 @@ A dump that is still downloading fails that check and is refused, instead of bei
 
 ### `pipeline`: Full Workflow (Recommended)
 
-Runs extract, analytics and load in sequence.
+Runs extract, analytics, infoboxes, and load in sequence.
 
 ```bash
 dedalus pipeline -i <dump.xml.bz2> -o <output-dir> [OPTIONS]
@@ -89,6 +92,7 @@ dedalus pipeline -i <dump.xml.bz2> -o <output-dir> [OPTIONS]
 | `--no-cache` | Rebuild the title index instead of loading `index.cache` | Off |
 | `--clean` | Clear existing checkpoint and outputs before starting | Off |
 | `--no-analytics` | Skip analytics | Off |
+| `--no-infoboxes` | Skip the infobox pass | Off |
 | `--no-load` | Skip the DuckDB load | Off |
 | `--db-path` | DuckDB file, relative to the output directory | `wikipedia.duckdb` |
 | `--multistream-index` | Path to the multistream index file | Auto-detected |
@@ -124,9 +128,27 @@ dedalus analytics -o <output-dir> [OPTIONS]
 | `--pagerank-iterations` | Maximum PageRank iterations | `20` |
 | `--damping` | PageRank damping factor | `0.85` |
 
+### `infoboxes`: Infobox Tables
+
+Flattens the infoboxes in `content.jsonl` into two CSVs.
+`infobox_fields.csv` has one row per field of each infobox.
+`infobox_field_targets.csv` has one row per article link inside a field value, resolved through redirects.
+
+```bash
+dedalus infoboxes -i <dump.xml.bz2> -o <output-dir>
+```
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `-i, --input` | The dump `index.cache` was built from, spelled as it was given to `extract` | Required |
+| `-o, --output` | Directory holding `content.jsonl`, `nodes.csv` and `index.cache` | Required |
+
+The pass refuses to run when `index.cache` is missing or was built from another dump.
+Every extraction deletes both CSVs, since they are derived from `content.jsonl`.
+
 ### `load`: DuckDB Load
 
-Copies the extracted CSVs, and `analytics.csv` when it exists, into one DuckDB file.
+Copies the extracted CSVs and `content.jsonl` into one DuckDB file, with `analytics.csv` and the two infobox CSVs when they exist.
 
 ```bash
 dedalus load -o <output-dir> [OPTIONS]
@@ -151,7 +173,7 @@ dedalus stats -o <output-dir>
 
 ### `tui`: Interactive Terminal UI
 
-A form for each operation (Extract, Analytics, Load), with live extraction stats and a scrolling log.
+A form for each operation (Extract, Analytics, Infoboxes, Load), with live extraction stats and a scrolling log.
 
 ```bash
 dedalus tui
@@ -191,6 +213,7 @@ dedalus pipeline -i enwiki-multistream.xml.bz2 -o output/ --no-load -v
 # Step by step
 dedalus extract -i enwiki-multistream.xml.bz2 -o output/ -v
 dedalus analytics -o output/
+dedalus infoboxes -i enwiki-multistream.xml.bz2 -o output/
 dedalus load -o output/ --clean
 
 # Resume an interrupted extraction
@@ -211,6 +234,8 @@ output/
 ├── article_external_links.csv  # Article-to-external-link rows
 ├── content.jsonl               # Article content, one JSON object per line
 ├── analytics.csv               # id, pagerank, community, degree
+├── infobox_fields.csv          # One row per infobox field
+├── infobox_field_targets.csv   # One row per article link in an infobox field
 ├── wikipedia.duckdb            # All of the above as DuckDB tables
 ├── index.cache                 # Cached title-to-id index
 └── checkpoint.bin              # Resume state, removed when extraction completes
@@ -231,6 +256,12 @@ A link target or category name written either way resolves to the same entry.
 | `external_links`, `article_external_links` | `id`, `url`; `article_id`, `link_id` |
 | `article_content` | `id`, `title`, `abstract_text`, `categories`, `infoboxes`, `sections`, `timestamp`, `is_disambiguation` |
 | `analytics` | `id`, `pagerank`, `community`, `degree` |
+| `infobox_fields` | `article_id`, `box_idx`, `field_idx`, `infobox_type`, `infobox_type_raw`, `key`, `key_raw`, `value` |
+| `infobox_field_targets` | `article_id`, `box_idx`, `field_idx`, `key`, `ord`, `target_title`, `dst` (NULL when the target is not an article) |
+| `article_meta` (view) | `article_id`, `timestamp`, `is_disambiguation` |
+
+`infobox_type` and `key` are normalized: `Infobox programming language` becomes `programming language`, and `influenced by` becomes `influenced_by`.
+A target joins to its field on `(article_id, box_idx, field_idx)`.
 
 ```sql
 -- The ten highest-ranked articles
@@ -248,6 +279,12 @@ WHERE l.src = (SELECT id FROM articles WHERE title = 'Rust (programming language
 SELECT a.title, count(*) AS size
 FROM analytics x JOIN articles a ON a.id = x.community
 GROUP BY a.title ORDER BY size DESC LIMIT 10;
+
+-- What influenced a language, from its infobox
+SELECT t.target_title, t.dst
+FROM infobox_field_targets t JOIN articles a ON a.id = t.article_id
+WHERE a.title = 'Rust (programming language)' AND t.key = 'influenced_by'
+ORDER BY t.ord;
 ```
 
 A community is identified by the page id of one of its articles.
@@ -291,7 +328,9 @@ Plan for 16 GB of RAM or more and an SSD.
 3. **Analytics**: builds a compressed sparse row graph from LINKS_TO edges in two passes over `edges.csv`.
    It then computes PageRank and label propagation, both in parallel with rayon, and degree.
    PageRank spreads the rank of pages with no outgoing links evenly, so ranks sum to 1.
-4. **Load**: one `CREATE TABLE ... AS SELECT ... FROM read_csv(...)` per CSV, with explicit column types.
+4. **Infoboxes**: reads `content.jsonl` in batches, turns each batch's infoboxes into rows in parallel, and writes them in line order, once per CSV.
+   Link targets resolve through the same title index and redirects as `LINKS_TO` edges.
+5. **Load**: one `CREATE TABLE ... AS SELECT ... FROM read_csv(...)` per CSV, with explicit column types, and `read_json` for `content.jsonl`.
 
 ## Development
 

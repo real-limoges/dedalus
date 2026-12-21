@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Added
+- Infobox pass (`dedalus infoboxes`, a `pipeline` step skipped with `--no-infoboxes`, and an Infoboxes tab in the TUI): flattens the infoboxes in `content.jsonl` into `infobox_fields.csv` and `infobox_field_targets.csv`, with link targets resolved through redirects.
+  `load` adds them as the `infobox_fields` and `infobox_field_targets` tables beside an `article_meta` view.
 - DuckDB load pass (`dedalus load`, the last `pipeline` step, and a Load tab in the TUI): one table per merged CSV plus `analytics`, built in a `.tmp` file and renamed into place.
   The build links Homebrew's `libduckdb`; CI downloads DuckDB's prebuilt Linux library instead.
 - `analytics.csv`: PageRank, community and degree per article, replacing the fields written into SurrealDB.

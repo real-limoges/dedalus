@@ -30,6 +30,28 @@ pub fn extract_infoboxes(text: &str) -> Vec<Infobox> {
     results
 }
 
+/// `Infobox_Programming  language` becomes `programming language`.
+/// A bare `{{Infobox ...}}` with no type word becomes the empty string.
+#[must_use]
+pub fn normalize_infobox_type(raw: &str) -> String {
+    let lowered = raw.replace('_', " ").to_lowercase();
+    let mut words = lowered.split_whitespace().peekable();
+    if words.peek() == Some(&"infobox") {
+        words.next();
+    }
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// `Influenced by`, `influenced_by` and `influenced-by` all become `influenced_by`.
+#[must_use]
+pub fn normalize_key(raw: &str) -> String {
+    raw.to_lowercase()
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '_')
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
 /// Case-insensitive, with whitespace allowed after the braces.
 fn find_infobox_start(bytes: &[u8]) -> Option<usize> {
     let mut offset = 0;
@@ -165,6 +187,32 @@ fn split_at_depth_zero(content: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn infobox_types_normalize() {
+        assert_eq!(
+            normalize_infobox_type("Infobox programming language"),
+            "programming language"
+        );
+        assert_eq!(normalize_infobox_type(" infobox_Person "), "person");
+        assert_eq!(
+            normalize_infobox_type("Infobox  musical   artist"),
+            "musical artist"
+        );
+        assert_eq!(normalize_infobox_type("Infobox"), "");
+    }
+
+    #[test]
+    fn keys_normalize() {
+        for raw in [
+            "influenced by",
+            "Influenced_by",
+            " influenced-by ",
+            "influenced  by",
+        ] {
+            assert_eq!(normalize_key(raw), "influenced_by", "{raw:?}");
+        }
+    }
 
     #[test]
     fn extract_simple_infobox() {

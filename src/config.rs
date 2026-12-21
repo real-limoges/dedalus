@@ -31,6 +31,9 @@ pub const CSV_READER_BUF_SIZE: usize = 256 * 1024;
 /// 256 KB, for bz2 decompression and cache and checkpoint I/O.
 pub const BUFREADER_CAPACITY: usize = 256 * 1024;
 
+/// Lines of `content.jsonl` the infobox pass turns into rows per parallel batch.
+pub const INFOBOX_BATCH_LINES: usize = 10_000;
+
 pub const INDEX_INITIAL_ARTICLES: usize = 8_000_000;
 
 pub const INDEX_INITIAL_REDIRECTS: usize = 10_000_000;

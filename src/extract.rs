@@ -14,7 +14,6 @@ use crate::models::{ArticleBlob, CONTENT_FILE, EdgeType, PageType, WikiPage};
 use crate::multistream::{self, StreamRange};
 use crate::parser::WikiReader;
 use crate::stats::ExtractionStats;
-use crate::title::{is_namespace_link, normalize_title};
 use anyhow::{Context, Result, ensure};
 use indicatif::ProgressBar;
 use rayon::prelude::*;
@@ -27,6 +26,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use tracing::{info, warn};
+
+/// Later passes derive these from extraction's output, so extraction removes them.
+const DERIVED_FILES: [&str; 3] = [
+    crate::analytics::ANALYTICS_FILE,
+    crate::infobox_tables::INFOBOX_FIELDS_FILE,
+    crate::infobox_tables::INFOBOX_TARGETS_FILE,
+];
 
 // -- CSV output --------------------------------------------------------------
 
@@ -310,11 +316,7 @@ fn process_article_edges(
     let mut local_edges: Vec<(u32, EdgeType)> = Vec::with_capacity(16);
     let mut invalid_count = 0u64;
 
-    for (link_start, raw_target) in content::link_targets(text) {
-        let target_title = normalize_title(raw_target);
-        if target_title.is_empty() || is_namespace_link(&target_title) {
-            continue;
-        }
+    for (link_start, target_title) in content::article_links(text) {
         if let Some(target_id) = index.resolve_canonical(&target_title) {
             let edge_type = match &see_also {
                 Some(section) if section.contains(&link_start) => EdgeType::SeeAlso,
@@ -670,8 +672,8 @@ pub fn run_extraction_with_stats(
     } else {
         prepare_output_dir(output_dir)?;
     }
-    if mode == OpenMode::Fresh {
-        remove_stale_analytics(output_dir)?;
+    if mode != OpenMode::DryRun {
+        remove_stale_derived(output_dir)?;
     }
     if let Some(cp) = resume {
         truncate_to_checkpoint(output_dir, &cp.file_lengths)?;
@@ -766,12 +768,15 @@ fn prepare_output_dir(output_dir: &str) -> Result<()> {
     Ok(())
 }
 
-fn remove_stale_analytics(output_dir: &str) -> Result<()> {
-    let path = Path::new(output_dir).join(crate::analytics::ANALYTICS_FILE);
-    if path.exists() {
-        info!(path = %path.display(), "Removing analytics.csv from an earlier run");
-        fs::remove_file(&path)
-            .with_context(|| format!("Failed to remove stale {}", path.display()))?;
+/// A resumed run appends to `content.jsonl`, so these are stale after a resume too.
+fn remove_stale_derived(output_dir: &str) -> Result<()> {
+    for name in DERIVED_FILES {
+        let path = Path::new(output_dir).join(name);
+        if path.exists() {
+            info!(path = %path.display(), "Removing a derived file from an earlier run");
+            fs::remove_file(&path)
+                .with_context(|| format!("Failed to remove stale {}", path.display()))?;
+        }
     }
     Ok(())
 }
