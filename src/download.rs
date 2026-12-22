@@ -1,6 +1,8 @@
 //! `dedalus download`: one dated multistream dump and its index, SHA-1 verified.
 //! Files come from the dated directory, never `latest/`, so a resume cannot
 //! stitch two dumps together; a `.part` is renamed only once its SHA-1 matches.
+//! The SHA-1 list always comes from dumps.wikimedia.org, whichever mirror
+//! serves the data.
 
 use anyhow::{Context, Result, bail, ensure};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -16,12 +18,48 @@ use tracing::{info, warn};
 use ureq::Agent;
 use ureq::http::Response;
 
+const WIKIMEDIA: &str = "https://dumps.wikimedia.org/";
+
 /// Tried in this order.
 pub const MIRRORS: &[&str] = &[
     "https://dumps.wikimedia.your.org/",
     "https://ftp.acc.umu.se/mirror/wikimedia.org/dumps/",
-    "https://dumps.wikimedia.org/",
+    WIKIMEDIA,
 ];
+
+/// Where the SHA-1 list comes from. Data may come from any mirror, but never
+/// the list: a mirror that alters a dump can alter the list beside it to match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChecksumOrigin(String);
+
+impl ChecksumOrigin {
+    pub fn wikimedia() -> Self {
+        ChecksumOrigin(WIKIMEDIA.to_string())
+    }
+}
+
+/// The origin did not serve the SHA-1 list. No mirror's list stands in for it.
+#[derive(Debug)]
+pub struct OriginUnreachable {
+    pub url: String,
+    pub cause: anyhow::Error,
+}
+
+impl fmt::Display for OriginUnreachable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "could not fetch the SHA-1 list from {}; a mirror's list is not trusted in its place",
+            self.url
+        )
+    }
+}
+
+impl std::error::Error for OriginUnreachable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.cause.as_ref())
+    }
+}
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -93,7 +131,7 @@ pub fn run_download(job: &DownloadJob) -> Result<Downloaded> {
         .with_context(|| format!("creating {}", job.output_dir.display()))?;
 
     let agent = build_agent();
-    let checksums = fetch_checksums(&agent, &job.mirrors, job.date.as_ref())?;
+    let checksums = fetch_checksums(&agent, &ChecksumOrigin::wikimedia(), job.date.as_ref())?;
     let release = release_from_checksums(&checksums, job.date.as_ref())?;
     info!(date = %release.date, "Downloading the multistream dump and index");
 
@@ -116,10 +154,11 @@ fn build_agent() -> Agent {
         .into()
 }
 
-fn checksums_url(mirror: &str, date: Option<&DumpDate>) -> String {
+fn checksums_url(origin: &ChecksumOrigin, date: Option<&DumpDate>) -> String {
+    let base = &origin.0;
     match date {
-        Some(date) => format!("{mirror}enwiki/{date}/enwiki-{date}-sha1sums.txt"),
-        None => format!("{mirror}enwiki/latest/enwiki-latest-sha1sums.txt"),
+        Some(date) => format!("{base}enwiki/{date}/enwiki-{date}-sha1sums.txt"),
+        None => format!("{base}enwiki/latest/enwiki-latest-sha1sums.txt"),
     }
 }
 
@@ -127,17 +166,13 @@ fn file_url(mirror: &str, date: &DumpDate, name: &str) -> String {
     format!("{mirror}enwiki/{date}/{name}")
 }
 
-fn fetch_checksums(agent: &Agent, mirrors: &[String], date: Option<&DumpDate>) -> Result<String> {
-    for mirror in mirrors {
-        let url = checksums_url(mirror, date);
-        match fetch_text(agent, &url) {
-            Ok(text) => return Ok(text),
-            Err(e) => {
-                warn!(%url, error = %format!("{e:#}"), "Checksum list failed, trying the next mirror")
-            }
-        }
-    }
-    bail!("no mirror served the SHA-1 list")
+fn fetch_checksums(
+    agent: &Agent,
+    origin: &ChecksumOrigin,
+    date: Option<&DumpDate>,
+) -> Result<String> {
+    let url = checksums_url(origin, date);
+    fetch_text(agent, &url).map_err(|cause| OriginUnreachable { url, cause }.into())
 }
 
 fn fetch_text(agent: &Agent, url: &str) -> Result<String> {
@@ -644,5 +679,34 @@ mod tests {
 
         let path = fetch_verified(&build_agent(), &job, &date("20261101"), &file()).unwrap();
         assert_eq!(fs::read(&path).unwrap(), BODY);
+    }
+
+    #[test]
+    fn the_default_origin_is_wikimedia_not_a_mirror() {
+        assert_eq!(
+            checksums_url(&ChecksumOrigin::wikimedia(), Some(&date("20261101"))),
+            "https://dumps.wikimedia.org/enwiki/20261101/enwiki-20261101-sha1sums.txt"
+        );
+    }
+
+    #[test]
+    fn the_checksum_list_comes_from_the_origin() {
+        let list: &'static str = sample_list().leak();
+        let origin = ChecksumOrigin(serve(list.as_bytes(), 1));
+        let text = fetch_checksums(&build_agent(), &origin, Some(&date("20261101"))).unwrap();
+        assert_eq!(text, list);
+    }
+
+    #[test]
+    fn an_unreachable_origin_is_a_named_error() {
+        let origin = ChecksumOrigin("http://127.0.0.1:9/".to_string());
+        let err = fetch_checksums(&build_agent(), &origin, Some(&date("20261101"))).unwrap_err();
+        let unreachable = err
+            .downcast_ref::<OriginUnreachable>()
+            .expect("an OriginUnreachable");
+        assert_eq!(
+            unreachable.url,
+            "http://127.0.0.1:9/enwiki/20261101/enwiki-20261101-sha1sums.txt"
+        );
     }
 }

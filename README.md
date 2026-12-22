@@ -53,6 +53,8 @@ It reads the release date from `latest/`, then downloads from that date's direct
 An interrupted download resumes from its `.part` file, and a mirror that fails or stalls for 60 seconds hands over to the next.
 A file gets its final name only once its SHA-1 matches; a mismatched part is deleted so a rerun starts over.
 `--mirror <url>` replaces the built-in mirror list.
+The SHA-1 list always comes from dumps.wikimedia.org, never a mirror, so a mirror cannot serve an altered dump with a list to match.
+If dumps.wikimedia.org cannot be reached, the download stops.
 
 A multistream dump is a few hundred thousand independent bz2 streams of about 100 pages each, and the index file lists their byte offsets.
 Dedalus uses the index to decompress and parse streams in parallel on every core.
