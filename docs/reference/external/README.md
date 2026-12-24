@@ -10,6 +10,6 @@ Record where it came from and when it was retrieved, so a reader can tell which 
 
 Large sources are expensive to open, so keep their read cost in the index accurate and their `read_when` specific.
 
-| File | Source | Retrieved |
-|---|---|---|
-| | | |
+| File | Source | sha256 | Retrieved |
+|---|---|---|---|
+| | | | |
