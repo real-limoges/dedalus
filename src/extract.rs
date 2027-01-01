@@ -34,25 +34,39 @@ const DERIVED_FILES: [&str; 3] = [
     crate::infobox_tables::INFOBOX_TARGETS_FILE,
 ];
 
-// -- CSV output --------------------------------------------------------------
+// CSV output
 
 type CsvRowWriter = csv::Writer<Box<dyn Write + Send>>;
 
-#[derive(Clone, Copy, PartialEq)]
-enum OpenMode {
+/// How the pass treats output files and checkpoints.
+// Only one exists per run, so the variant size gap costs nothing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum ExtractMode {
     DryRun,
-    Fresh,
-    /// Append to files already cut back to the checkpoint.
-    Resume,
+    Fresh {
+        checkpoint_mgr: CheckpointManager,
+    },
+    Resume {
+        checkpoint: Checkpoint,
+        checkpoint_mgr: CheckpointManager,
+    },
 }
 
-fn open_sink(path: &Path, mode: OpenMode) -> Result<Box<dyn Write + Send>> {
+/// Where the pages come from.
+#[derive(Debug, Clone, Copy)]
+pub enum Reading<'a> {
+    Sequential,
+    Multistream(&'a [StreamRange]),
+}
+
+fn open_sink(path: &Path, mode: &ExtractMode) -> Result<Box<dyn Write + Send>> {
     let file = match mode {
-        OpenMode::DryRun => return Ok(Box::new(std::io::sink())),
-        OpenMode::Fresh => {
+        ExtractMode::DryRun => return Ok(Box::new(std::io::sink())),
+        ExtractMode::Fresh { .. } => {
             File::create(path).with_context(|| format!("Failed to create {}", path.display()))?
         }
-        OpenMode::Resume => OpenOptions::new()
+        ExtractMode::Resume { .. } => OpenOptions::new()
             .append(true)
             .open(path)
             .with_context(|| format!("Failed to open {} for append", path.display()))?,
@@ -68,13 +82,13 @@ fn open_csv(
     output_dir: &str,
     file_name: &str,
     header: [&str; 3],
-    mode: OpenMode,
+    mode: &ExtractMode,
 ) -> Result<CsvRowWriter> {
     let sink = open_sink(&Path::new(output_dir).join(file_name), mode)?;
     let mut writer = csv::WriterBuilder::new()
         .has_headers(false)
         .from_writer(sink);
-    if mode != OpenMode::Resume {
+    if !matches!(mode, ExtractMode::Resume { .. }) {
         writer
             .write_record(header)
             .with_context(|| format!("Failed to write header of {file_name}"))?;
@@ -103,11 +117,11 @@ impl EntityFiles {
         output_dir: &str,
         (nodes, relationships): (CsvType, CsvType),
         (label, rel_type): (&'static str, &'static str),
-        mode: OpenMode,
+        mode: &ExtractMode,
     ) -> Result<Self> {
         let seen = match mode {
-            OpenMode::Resume => seen_names_in(output_dir, nodes)?,
-            OpenMode::Fresh | OpenMode::DryRun => FxHashSet::default(),
+            ExtractMode::Resume { .. } => seen_names_in(output_dir, nodes)?,
+            ExtractMode::Fresh { .. } | ExtractMode::DryRun => FxHashSet::default(),
         };
         let open = |csv_type: CsvType| {
             open_csv(output_dir, &csv_type.file_name(), csv_type.header(), mode)
@@ -157,7 +171,7 @@ struct OutputFiles {
 
 impl OutputFiles {
     /// On resume, call after `truncate_to_checkpoint`: the dedupe sets come from the cut files.
-    fn open(output_dir: &str, mode: OpenMode) -> Result<Self> {
+    fn open(output_dir: &str, mode: &ExtractMode) -> Result<Self> {
         let open = |csv_type: CsvType| {
             open_csv(output_dir, &csv_type.file_name(), csv_type.header(), mode)
         };
@@ -254,16 +268,19 @@ struct ProcessedChunk {
 fn write_chunk(
     files: &mut OutputFiles,
     chunk: ProcessedChunk,
-    checkpoint_mgr: Option<&CheckpointManager>,
+    mode: &ExtractMode,
     stats: &ExtractionStats,
 ) -> Result<()> {
     for article in &chunk.articles {
         files.append(article, stats)?;
     }
     files.flush()?;
-    if let (Some(mgr), AfterChunk::Checkpoint { point, pages_read }) = (checkpoint_mgr, chunk.after)
+    if let (
+        ExtractMode::Fresh { checkpoint_mgr } | ExtractMode::Resume { checkpoint_mgr, .. },
+        AfterChunk::Checkpoint { point, pages_read },
+    ) = (mode, chunk.after)
     {
-        mgr.save(point, pages_read, files.lengths()?, stats)?;
+        checkpoint_mgr.save(point, pages_read, files.lengths()?, stats)?;
     }
     Ok(())
 }
@@ -304,12 +321,14 @@ fn seen_names_in(output_dir: &str, csv_type: CsvType) -> Result<FxHashSet<String
     Ok(seen)
 }
 
-// -- Per-page extraction -----------------------------------------------------
+// Per-page extraction
 
 /// Links in the "See also" section are SeeAlso, the rest LinksTo.
+/// Links to the page itself are dropped after redirect resolution.
 /// Returns (deduplicated edges, unresolved link count).
 fn process_article_edges(
     text: &str,
+    page_id: u32,
     index: &WikiIndex,
     see_also: Option<std::ops::Range<usize>>,
 ) -> (Vec<(u32, EdgeType)>, u64) {
@@ -317,15 +336,18 @@ fn process_article_edges(
     let mut invalid_count = 0u64;
 
     for (link_start, target_title) in content::article_links(text) {
-        if let Some(target_id) = index.resolve_canonical(&target_title) {
-            let edge_type = match &see_also {
-                Some(section) if section.contains(&link_start) => EdgeType::SeeAlso,
-                _ => EdgeType::LinksTo,
-            };
-            local_edges.push((target_id, edge_type));
-        } else {
+        let Some(target_id) = index.resolve_canonical(&target_title) else {
             invalid_count += 1;
+            continue;
+        };
+        if target_id == page_id {
+            continue;
         }
+        let edge_type = match &see_also {
+            Some(section) if section.contains(&link_start) => EdgeType::SeeAlso,
+            _ => EdgeType::LinksTo,
+        };
+        local_edges.push((target_id, edge_type));
     }
 
     local_edges.sort_unstable();
@@ -395,8 +417,12 @@ fn extract_article(page: WikiPage, index: &WikiIndex) -> ExtractedArticle {
             content: Content::NoText,
         };
     };
-    let (edges, invalid_links) =
-        process_article_edges(&text, index, content::see_also_section_range(&text));
+    let (edges, invalid_links) = process_article_edges(
+        &text,
+        page.id,
+        index,
+        content::see_also_section_range(&text),
+    );
     let categories = owned(content::extract_categories(&text));
     let infoboxes = infobox::extract_infoboxes(&text);
     let rows = ArticleRows {
@@ -477,7 +503,7 @@ fn process_chunk(
     Ok(ProcessedChunk { articles, after })
 }
 
-// -- Reading the dump in chunks ----------------------------------------------
+// Reading the dump in chunks
 
 /// The dump as page chunks, in dump order.
 // Only one exists per run, so the variant size gap costs nothing.
@@ -495,27 +521,27 @@ enum PageSource<'a> {
 }
 
 impl<'a> PageSource<'a> {
-    fn open(
-        dump_path: &'a str,
-        ranges: Option<&'a [StreamRange]>,
-        resume: Option<ResumePoint>,
-    ) -> Result<Self> {
-        match (ranges, resume) {
-            (Some(ranges), None) => Ok(Self::Multistream {
+    fn open(dump_path: &'a str, reading: Reading<'a>, resume: Option<ResumePoint>) -> Result<Self> {
+        match (reading, resume) {
+            (Reading::Multistream(ranges), None) => Ok(Self::Multistream {
                 dump_path,
                 ranges,
                 next_stream: 0,
             }),
-            (Some(ranges), Some(ResumePoint::AfterStreams(done))) => Ok(Self::Multistream {
-                dump_path,
-                ranges,
-                next_stream: done,
-            }),
-            (None, resume) => {
+            (Reading::Multistream(ranges), Some(ResumePoint::AfterStreams(done))) => {
+                Ok(Self::Multistream {
+                    dump_path,
+                    ranges,
+                    next_stream: done,
+                })
+            }
+            (Reading::Sequential, resume) => {
                 let skip = match resume {
                     None => 0,
                     Some(ResumePoint::AfterPages(done)) => done,
-                    Some(other) => anyhow::bail!("Cannot resume a standard dump from {other:?}"),
+                    Some(ResumePoint::AfterStreams(other)) => {
+                        anyhow::bail!("Cannot resume a standard dump from {other:?}")
+                    }
                 };
                 let mut reader = WikiReader::new(dump_path, false)
                     .with_context(|| format!("Failed to open wiki dump: {dump_path}"))?;
@@ -535,7 +561,7 @@ impl<'a> PageSource<'a> {
                     pages_read: skip,
                 })
             }
-            (Some(_), Some(other)) => {
+            (Reading::Multistream(_), Some(ResumePoint::AfterPages(other))) => {
                 anyhow::bail!("Cannot resume a multistream dump from {other:?}")
             }
         }
@@ -597,7 +623,7 @@ fn apply_limit(pages: &mut Vec<WikiPage>, limit: Option<u64>, pages_read: u64) -
     }
 }
 
-// -- Running the pass --------------------------------------------------------
+// Running the pass
 
 #[derive(Debug, Clone)]
 pub struct ExtractionConfig<'a> {
@@ -605,11 +631,9 @@ pub struct ExtractionConfig<'a> {
     pub output_dir: &'a str,
     pub index: &'a WikiIndex,
     pub limit: Option<u64>,
-    pub dry_run: bool,
     pub chunk_pages: u32,
-    pub resume_from: Option<&'a Checkpoint>,
-    pub checkpoint_mgr: Option<&'a CheckpointManager>,
-    pub multistream_ranges: Option<&'a [StreamRange]>,
+    pub mode: ExtractMode,
+    pub reading: Reading<'a>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -652,49 +676,44 @@ pub fn run_extraction_with_stats(
 ) -> Result<ExtractionEnd> {
     let output_dir = config.output_dir;
 
-    let resume = config.resume_from;
-    if let Some(cp) = resume {
-        stats.restore_from(&cp.stats);
+    if let ExtractMode::Resume { checkpoint, .. } = &config.mode {
+        stats.restore_from(&checkpoint.stats);
         info!(
-            resume_point = ?cp.resume_point,
+            resume_point = ?checkpoint.resume_point,
             articles = stats.articles(),
             "Resuming from checkpoint"
         );
     }
 
-    let mode = match (config.dry_run, resume) {
-        (true, _) => OpenMode::DryRun,
-        (false, None) => OpenMode::Fresh,
-        (false, Some(_)) => OpenMode::Resume,
-    };
-    if mode == OpenMode::DryRun {
-        info!("Dry run mode - no files will be written")
+    if matches!(&config.mode, ExtractMode::DryRun) {
+        info!("Dry run mode - no files will be written");
     } else {
         prepare_output_dir(output_dir)?;
-    }
-    if mode != OpenMode::DryRun {
         remove_stale_derived(output_dir)?;
     }
-    if let Some(cp) = resume {
-        truncate_to_checkpoint(output_dir, &cp.file_lengths)?;
+    if let ExtractMode::Resume { checkpoint, .. } = &config.mode {
+        truncate_to_checkpoint(output_dir, &checkpoint.file_lengths)?;
     }
 
-    let mut files = OutputFiles::open(output_dir, mode)?;
+    let mut files = OutputFiles::open(output_dir, &config.mode)?;
 
     info!("Starting extraction from: {}", config.input_path);
-    if let Some(ranges) = config.multistream_ranges {
+    if let Reading::Multistream(ranges) = config.reading {
         info!(
             streams = ranges.len(),
             "Using multistream parallel extraction"
         );
     }
-    let mut source = PageSource::open(
-        config.input_path,
-        config.multistream_ranges,
-        resume.map(|cp| cp.resume_point),
-    )?;
+    let resume_point = match &config.mode {
+        ExtractMode::Resume { checkpoint, .. } => Some(checkpoint.resume_point),
+        ExtractMode::Fresh { .. } | ExtractMode::DryRun => None,
+    };
+    let mut source = PageSource::open(config.input_path, config.reading, resume_point)?;
     let chunk_pages = config.chunk_pages.max(1) as usize;
-    let mut pages_read = resume.map_or(0, |cp| cp.pages_read);
+    let mut pages_read = match &config.mode {
+        ExtractMode::Resume { checkpoint, .. } => checkpoint.pages_read,
+        ExtractMode::Fresh { .. } | ExtractMode::DryRun => 0,
+    };
     let progress = progress_bar(hide_progress);
 
     let mut chunk = source.next_chunk(chunk_pages)?;
@@ -722,7 +741,7 @@ pub fn run_extraction_with_stats(
                 rayon::join(
                     || process_chunk(pages, config.index, after),
                     || match to_write {
-                        Some(done) => write_chunk(&mut files, done, config.checkpoint_mgr, &stats),
+                        Some(done) => write_chunk(&mut files, done, &config.mode, &stats),
                         None => Ok(()),
                     },
                 )
@@ -734,7 +753,7 @@ pub fn run_extraction_with_stats(
         chunk = next?;
     };
     if let Some(last) = unwritten {
-        write_chunk(&mut files, last, config.checkpoint_mgr, &stats)?;
+        write_chunk(&mut files, last, &config.mode, &stats)?;
     }
 
     progress.finish_and_clear();
@@ -795,7 +814,22 @@ fn progress_bar(hidden: bool) -> ProgressBar {
     pb
 }
 
-// -- The whole `extract` command ----------------------------------------------
+// The whole `extract` command
+
+/// What the job asks the pass to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobMode {
+    DryRun,
+    Fresh,
+    Resume,
+}
+
+/// Where the multistream index comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexChoice {
+    Detect,
+    At(String),
+}
 
 /// Shared by the CLI and the TUI so they cannot drift apart.
 #[derive(Debug, Clone)]
@@ -803,13 +837,11 @@ pub struct ExtractJob {
     pub input: String,
     pub output: String,
     pub limit: Option<u64>,
-    pub dry_run: bool,
-    pub resume: bool,
+    pub mode: JobMode,
     pub no_cache: bool,
     pub clean: bool,
     pub checkpoint_interval: u32,
-    /// Detected from the dump's name when `None`.
-    pub multistream_index: Option<String>,
+    pub multistream_index: IndexChoice,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -834,10 +866,10 @@ pub fn run_extract_job(
     fs::create_dir_all(&job.output)
         .with_context(|| format!("Failed to create output directory: {}", job.output))?;
 
-    let index_path = job
-        .multistream_index
-        .clone()
-        .or_else(|| multistream::detect_index_path(&job.input));
+    let index_path = match &job.multistream_index {
+        IndexChoice::At(path) => Some(path.clone()),
+        IndexChoice::Detect => multistream::detect_index_path(&job.input),
+    };
     let ranges = match &index_path {
         Some(path) => {
             info!(index = %path, "Using multistream parallel parsing");
@@ -845,22 +877,29 @@ pub fn run_extract_job(
         }
         None => None,
     };
+    let reading = match ranges.as_deref() {
+        Some(ranges) => Reading::Multistream(ranges),
+        None => Reading::Sequential,
+    };
 
     let start_indexing = Instant::now();
-    let index = load_or_build_index(job, ranges.as_deref())?;
+    let index = load_or_build_index(job, reading)?;
     let indexing_secs = start_indexing.elapsed().as_secs_f64();
     info!(duration_secs = indexing_secs, "Indexing complete");
 
     let identity = RunIdentity::of(&job.input, &job.output, ranges.is_some())?;
-    let checkpoint_mgr = (!job.dry_run).then(|| CheckpointManager::new(identity.clone()));
-    let checkpoint = if job.resume && !job.clean {
-        let found = checkpoint::load_if_valid(&identity)?;
-        if found.is_none() {
-            info!("No valid checkpoint found, starting fresh");
-        }
-        found
-    } else {
-        None
+    let checkpoint = match job.mode {
+        JobMode::Resume if !job.clean => match checkpoint::load_if_valid(&identity)? {
+            checkpoint::CheckpointLoad::Valid(checkpoint) => Some(checkpoint),
+            outcome => {
+                info!(
+                    reason = outcome.reason(),
+                    "No usable checkpoint; starting fresh"
+                );
+                None
+            }
+        },
+        _ => None,
     };
 
     if cancel.load(Ordering::Acquire) {
@@ -871,25 +910,40 @@ pub fn run_extract_job(
         });
     }
 
+    let mode = match job.mode {
+        JobMode::DryRun => ExtractMode::DryRun,
+        JobMode::Fresh | JobMode::Resume => {
+            let checkpoint_mgr = CheckpointManager::new(identity);
+            match checkpoint {
+                Some(checkpoint) => ExtractMode::Resume {
+                    checkpoint,
+                    checkpoint_mgr,
+                },
+                None => ExtractMode::Fresh { checkpoint_mgr },
+            }
+        }
+    };
+
     let start_extracting = Instant::now();
     let config = ExtractionConfig {
         input_path: &job.input,
         output_dir: &job.output,
         index: &index,
         limit: job.limit,
-        dry_run: job.dry_run,
         chunk_pages: job.checkpoint_interval,
-        resume_from: checkpoint.as_ref(),
-        checkpoint_mgr: checkpoint_mgr.as_ref(),
-        multistream_ranges: ranges.as_deref(),
+        mode,
+        reading,
     };
     let end = run_extraction_with_stats(&config, stats, cancel, hide_progress)?;
     let extraction_secs = start_extracting.elapsed().as_secs_f64();
 
-    if end == ExtractionEnd::Completed
-        && let Some(mgr) = &checkpoint_mgr
-    {
-        mgr.clear()?;
+    if end == ExtractionEnd::Completed {
+        match &config.mode {
+            ExtractMode::Fresh { checkpoint_mgr } | ExtractMode::Resume { checkpoint_mgr, .. } => {
+                checkpoint_mgr.clear()?
+            }
+            ExtractMode::DryRun => {}
+        }
     }
 
     Ok(ExtractReport {
@@ -899,21 +953,22 @@ pub fn run_extract_job(
     })
 }
 
-fn load_or_build_index(job: &ExtractJob, ranges: Option<&[StreamRange]>) -> Result<WikiIndex> {
+fn load_or_build_index(job: &ExtractJob, reading: Reading<'_>) -> Result<WikiIndex> {
     let cache_path = cache::cache_path(&job.output);
     if job.no_cache {
         info!("Cache disabled, building fresh index");
-    } else if let Some(index) = cache::try_load_index(&cache_path, &job.input)? {
-        return Ok(index);
     } else {
-        info!("Building index (cache missing or stale)");
+        match cache::try_load_index(&cache_path, &job.input)? {
+            cache::CacheLoad::Loaded(index) => return Ok(index),
+            outcome => info!(reason = outcome.reason(), "Building index"),
+        }
     }
 
-    let index = match ranges {
-        Some(ranges) => WikiIndex::build_multistream(&job.input, ranges)?,
-        None => WikiIndex::build(&job.input)?,
+    let index = match reading {
+        Reading::Multistream(ranges) => WikiIndex::build_multistream(&job.input, ranges)?,
+        Reading::Sequential => WikiIndex::build(&job.input)?,
     };
-    if !job.dry_run
+    if job.mode != JobMode::DryRun
         && let Err(e) = cache::save_index(&index, &job.input, &job.output)
     {
         warn!(error = %e, "Failed to save index cache");
@@ -1005,7 +1060,42 @@ mod tests {
     }
 
     fn edges_of(text: &str) -> (Vec<(u32, EdgeType)>, u64) {
-        process_article_edges(text, &edges_index(), content::see_also_section_range(text))
+        edges_of_for(99, text)
+    }
+
+    fn edges_of_for(page_id: u32, text: &str) -> (Vec<(u32, EdgeType)>, u64) {
+        process_article_edges(
+            text,
+            page_id,
+            &edges_index(),
+            content::see_also_section_range(text),
+        )
+    }
+
+    #[test]
+    fn edges_drop_self_links_after_redirects() {
+        let (edges, invalid) = edges_of_for(1, "[[Rust]] [[Python]]");
+        assert_eq!(edges, vec![(3, EdgeType::LinksTo)]);
+        assert_eq!(invalid, 0);
+    }
+
+    #[test]
+    fn edges_drop_redirects_that_resolve_to_the_page_itself() {
+        let articles = [("Rust", 1u32), ("Python", 3)]
+            .into_iter()
+            .map(|(t, id)| (t.to_string(), id))
+            .collect();
+        let mut redirects = rustc_hash::FxHashMap::default();
+        redirects.insert("Redirect to Rust".to_string(), "Rust".to_string());
+        let index = WikiIndex::new(articles, redirects);
+        let (edges, invalid) = process_article_edges(
+            "[[Redirect to Rust]] [[Python]]",
+            1,
+            &index,
+            content::see_also_section_range(""),
+        );
+        assert_eq!(edges, vec![(3, EdgeType::LinksTo)]);
+        assert_eq!(invalid, 0);
     }
 
     #[test]
@@ -1050,7 +1140,6 @@ mod tests {
             title: format!("P{id}"),
             page_type: PageType::Article,
             text: None,
-            ns: Some(0),
             timestamp: None,
         }
     }

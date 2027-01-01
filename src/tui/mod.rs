@@ -16,13 +16,13 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::extract::ExtractionEnd;
-use app::{App, Operation, Outcome, Screen};
+use app::{App, JobFinished, Notice, Operation, Outcome, Screen, WorkerOutcome, WorkerState};
 use event::{AppEvent, EventHandler};
 use logging::TuiLogLayer;
 
@@ -79,20 +79,20 @@ fn run_app(
                     return Ok(());
                 }
 
-                let quit = match app.screen {
-                    Screen::Config => handle_config_key(app, key.code),
-                    Screen::Progress => {
-                        handle_progress_key(app, key.code);
-                        false
-                    }
-                    Screen::Done(_) => handle_done_key(app, key.code),
+                let quit = if matches!(&app.screen, Screen::Config) {
+                    handle_config_key(app, key.code)
+                } else if matches!(&app.screen, Screen::Progress { .. }) {
+                    handle_progress_key(app, key.code);
+                    false
+                } else {
+                    handle_done_key(app, key.code)
                 };
                 if quit {
                     return Ok(());
                 }
             }
             AppEvent::Tick => {
-                if app.screen == Screen::Progress {
+                if matches!(&app.screen, Screen::Progress { .. }) {
                     handle_tick(app);
                 }
             }
@@ -110,14 +110,14 @@ fn handle_config_key(app: &mut App, code: KeyCode) -> bool {
             let current = ops.iter().position(|&op| op == app.operation).unwrap_or(0);
             app.operation = ops[(current + 1) % ops.len()];
             app.field_index = 0;
-            app.error_message = None;
+            app.notice = Notice::Ready;
         }
         KeyCode::BackTab => {
             let ops = Operation::all();
             let current = ops.iter().position(|&op| op == app.operation).unwrap_or(0);
             app.operation = ops[(current + ops.len() - 1) % ops.len()];
             app.field_index = 0;
-            app.error_message = None;
+            app.notice = Notice::Ready;
         }
         KeyCode::Up => {
             if app.field_index > 0 {
@@ -136,12 +136,14 @@ fn handle_config_key(app: &mut App, code: KeyCode) -> bool {
             } else {
                 match app.validate() {
                     Ok(()) => {
-                        app.error_message = None;
-                        app.screen = Screen::Progress;
+                        app.notice = Notice::Ready;
+                        app.screen = Screen::Progress {
+                            started: Instant::now(),
+                        };
                         runner::start_operation(app);
                     }
                     Err(e) => {
-                        app.error_message = Some(e);
+                        app.notice = Notice::Invalid(e);
                     }
                 }
             }
@@ -192,8 +194,7 @@ fn handle_done_key(app: &mut App, code: KeyCode) -> bool {
         KeyCode::Char('q') | KeyCode::Esc => true,
         KeyCode::Char('r') => {
             app.screen = Screen::Config;
-            app.error_message = None;
-            app.status_message = "Ready".to_string();
+            app.notice = Notice::Ready;
             false
         }
         _ => false,
@@ -201,24 +202,33 @@ fn handle_done_key(app: &mut App, code: KeyCode) -> bool {
 }
 
 fn handle_tick(app: &mut App) {
-    if !app.worker_done.load(Ordering::Acquire) {
-        return;
-    }
-    let report = runner::take_extract_report(app);
-    let failed = app.worker_error.lock().map(|e| e.is_some()).unwrap_or(true);
-    let outcome = match (failed, report.map(|r| r.end)) {
-        (true, _) => Outcome::Failed,
-        (false, Some(ExtractionEnd::Cancelled)) => Outcome::Canceled,
-        (false, _) => Outcome::Completed,
+    let worker_outcome = match app.worker.lock() {
+        Ok(mut state) => match std::mem::replace(&mut *state, WorkerState::Running) {
+            WorkerState::Running => return,
+            WorkerState::Done(outcome) => outcome,
+        },
+        Err(_) => WorkerOutcome::Failed("The worker state is poisoned".to_string()),
     };
-    app.done_message = done_message(app.operation, outcome);
+    let outcome = match worker_outcome {
+        WorkerOutcome::Failed(message) => Outcome::Failed(message),
+        WorkerOutcome::Completed(JobFinished::Extract(report)) => {
+            app.indexing_secs = report.indexing_secs;
+            app.extraction_secs = report.extraction_secs;
+            match report.end {
+                ExtractionEnd::Completed => Outcome::Completed,
+                ExtractionEnd::Cancelled => Outcome::Canceled,
+            }
+        }
+        WorkerOutcome::Completed(JobFinished::Other) => Outcome::Completed,
+    };
+    app.done_message = done_message(app.operation, &outcome);
     app.screen = Screen::Done(outcome);
 }
 
-/// A failed run has none; its error is drawn from `worker_error`.
-fn done_message(operation: Operation, outcome: Outcome) -> String {
+/// A failed run has none; its error is in the outcome.
+fn done_message(operation: Operation, outcome: &Outcome) -> String {
     match (outcome, operation) {
-        (Outcome::Failed, _) => String::new(),
+        (Outcome::Failed(_), _) => String::new(),
         (Outcome::Canceled, _) => {
             "Extraction canceled; check Resume to continue from the last checkpoint".to_string()
         }
@@ -243,12 +253,12 @@ mod tests {
     #[test]
     fn a_failed_run_has_no_summary_line() {
         for &operation in Operation::all() {
-            assert!(done_message(operation, Outcome::Failed).is_empty());
+            assert!(done_message(operation, &Outcome::Failed("boom".to_string())).is_empty());
         }
     }
 
     #[test]
     fn a_canceled_extraction_says_how_to_resume() {
-        assert!(done_message(Operation::Extract, Outcome::Canceled).contains("Resume"));
+        assert!(done_message(Operation::Extract, &Outcome::Canceled).contains("Resume"));
     }
 }

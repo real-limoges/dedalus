@@ -8,20 +8,47 @@ use std::time::Instant;
 use crate::extract::ExtractReport;
 use crate::stats::ExtractionStats;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Screen {
     Config,
-    Progress,
+    Progress {
+        started: Instant,
+    },
     /// Carries the outcome, so the Done title cannot disagree with the run.
     Done(Outcome),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Outcome {
     Completed,
     Canceled,
-    /// The error is in `worker_error`.
-    Failed,
+    Failed(String),
+}
+
+/// The status line on the config screen.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Notice {
+    Ready,
+    Invalid(String),
+}
+
+/// What the worker slot holds once the worker thread returns.
+#[derive(Debug, Clone)]
+pub enum WorkerState {
+    Running,
+    Done(WorkerOutcome),
+}
+
+#[derive(Debug, Clone)]
+pub enum WorkerOutcome {
+    Failed(String),
+    Completed(JobFinished),
+}
+
+#[derive(Debug, Clone)]
+pub enum JobFinished {
+    Extract(ExtractReport),
+    Other,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -186,20 +213,16 @@ pub struct App {
     pub load_config: LoadConfigTui,
     pub analytics_config: AnalyticsConfigTui,
     pub infobox_config: InfoboxConfigTui,
-    pub status_message: String,
-    pub error_message: Option<String>,
+    pub notice: Notice,
 
     // Progress state
     pub stats: Arc<ExtractionStats>,
     pub cancel: Arc<AtomicBool>,
-    pub start_time: Option<Instant>,
-    pub worker_done: Arc<AtomicBool>,
-    pub worker_error: Arc<Mutex<Option<String>>>,
+    pub worker: Arc<Mutex<WorkerState>>,
     pub logs: Arc<Mutex<VecDeque<String>>>,
     /// How many lines above the newest the log view ends; 0 follows new lines.
     pub log_offset_from_bottom: usize,
     pub phase: String,
-    pub extract_report: Arc<Mutex<Option<ExtractReport>>>,
 
     // Done state
     pub done_message: String,
@@ -217,18 +240,14 @@ impl App {
             load_config: LoadConfigTui::default(),
             analytics_config: AnalyticsConfigTui::default(),
             infobox_config: InfoboxConfigTui::default(),
-            status_message: "Ready".to_string(),
-            error_message: None,
+            notice: Notice::Ready,
 
             stats: Arc::new(ExtractionStats::new()),
             cancel: Arc::new(AtomicBool::new(false)),
-            start_time: None,
-            worker_done: Arc::new(AtomicBool::new(false)),
-            worker_error: Arc::new(Mutex::new(None)),
+            worker: Arc::new(Mutex::new(WorkerState::Running)),
             logs,
             log_offset_from_bottom: 0,
             phase: String::new(),
-            extract_report: Arc::new(Mutex::new(None)),
 
             done_message: String::new(),
             indexing_secs: 0.0,
@@ -269,7 +288,10 @@ impl App {
                     self.extract_config.no_cache = !self.extract_config.no_cache
                 }
                 ExtractField::Clean => self.extract_config.clean = !self.extract_config.clean,
-                _ => {}
+                ExtractField::Input
+                | ExtractField::Output
+                | ExtractField::Limit
+                | ExtractField::Checkpoint => {}
             },
             Operation::Load => {
                 if LOAD_FIELDS[self.field_index] == LoadField::Clean {
@@ -289,7 +311,10 @@ impl App {
                 ExtractField::Output => Some(&mut self.extract_config.output),
                 ExtractField::Limit => Some(&mut self.extract_config.limit),
                 ExtractField::Checkpoint => Some(&mut self.extract_config.checkpoint),
-                _ => None,
+                ExtractField::DryRun
+                | ExtractField::Resume
+                | ExtractField::NoCache
+                | ExtractField::Clean => None,
             },
             Operation::Load => match LOAD_FIELDS[self.field_index] {
                 LoadField::Output => Some(&mut self.load_config.output),
@@ -319,6 +344,9 @@ impl App {
                 if self.extract_config.output.is_empty() {
                     return Err("Output directory is required".to_string());
                 }
+                if self.extract_config.dry_run && self.extract_config.resume {
+                    return Err("Dry run cannot be combined with Resume".to_string());
+                }
                 if !self.extract_config.limit.is_empty()
                     && self.extract_config.limit.parse::<u64>().is_err()
                 {
@@ -341,9 +369,7 @@ impl App {
                 {
                     return Err("PageRank iterations must be a number".to_string());
                 }
-                if self.analytics_config.damping.parse::<f64>().is_err() {
-                    return Err("Damping factor must be a number".to_string());
-                }
+                crate::analytics::parse_damping(&self.analytics_config.damping)?;
                 Ok(())
             }
             Operation::Infoboxes => {
@@ -388,11 +414,32 @@ mod tests {
     }
 
     #[test]
+    fn extract_rejects_dry_run_with_resume() {
+        let mut app = extract_app("1");
+        app.extract_config.dry_run = true;
+        app.extract_config.resume = true;
+        assert!(app.validate().is_err());
+    }
+
+    #[test]
     fn infoboxes_needs_an_input_dump() {
         let mut app = App::new(Arc::new(Mutex::new(VecDeque::new())));
         app.operation = Operation::Infoboxes;
         assert!(app.validate().is_err());
         app.infobox_config.input = "dump.xml.bz2".to_string();
         assert!(app.validate().is_ok());
+    }
+
+    #[test]
+    fn analytics_rejects_damping_outside_zero_and_one() {
+        let mut app = App::new(Arc::new(Mutex::new(VecDeque::new())));
+        app.operation = Operation::Analytics;
+        app.analytics_config.output = "output".to_string();
+        app.analytics_config.damping = "0.85".to_string();
+        assert!(app.validate().is_ok());
+        for bad in ["0", "1", "-0.1", "1.5", "x", "NaN"] {
+            app.analytics_config.damping = bad.to_string();
+            assert!(app.validate().is_err(), "{bad} should be rejected");
+        }
     }
 }

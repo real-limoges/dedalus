@@ -83,7 +83,7 @@ struct ExtractArgs {
     limit: Option<u64>,
 
     /// Run without writing any output files
-    #[arg(long)]
+    #[arg(long, conflicts_with = "resume")]
     dry_run: bool,
 
     /// Resume from last checkpoint if available
@@ -117,8 +117,12 @@ struct AnalyticsArgs {
     #[arg(long, default_value_t = dedalus::config::PAGERANK_ITERATIONS)]
     pagerank_iterations: u32,
 
-    /// PageRank damping factor
-    #[arg(long, default_value_t = dedalus::config::PAGERANK_DAMPING)]
+    /// PageRank damping factor, between 0 and 1
+    #[arg(
+        long,
+        default_value_t = dedalus::config::PAGERANK_DAMPING,
+        value_parser = dedalus::analytics::parse_damping
+    )]
     damping: f64,
 }
 
@@ -224,7 +228,10 @@ fn run_download(args: DownloadArgs) -> Result<()> {
     };
     let job = dedalus::download::DownloadJob {
         output_dir: args.output.into(),
-        date: args.date,
+        date: match args.date {
+            Some(date) => dedalus::download::DateChoice::On(date),
+            None => dedalus::download::DateChoice::Latest,
+        },
         mirrors,
     };
     let downloaded = dedalus::download::run_download(&job)?;
@@ -244,16 +251,25 @@ fn run_download(args: DownloadArgs) -> Result<()> {
 }
 
 fn run_extract(args: ExtractArgs) -> Result<()> {
+    let mode = if args.dry_run {
+        dedalus::extract::JobMode::DryRun
+    } else if args.resume {
+        dedalus::extract::JobMode::Resume
+    } else {
+        dedalus::extract::JobMode::Fresh
+    };
     let job = ExtractJob {
         input: args.input,
         output: args.output,
         limit: args.limit,
-        dry_run: args.dry_run,
-        resume: args.resume,
+        mode,
         no_cache: args.no_cache,
         clean: args.clean,
         checkpoint_interval: args.checkpoint_interval,
-        multistream_index: args.multistream_index,
+        multistream_index: match args.multistream_index {
+            Some(path) => dedalus::extract::IndexChoice::At(path),
+            None => dedalus::extract::IndexChoice::Detect,
+        },
     };
     let stats = Arc::new(ExtractionStats::new());
     let cancel = Arc::new(AtomicBool::new(false));

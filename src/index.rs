@@ -112,7 +112,7 @@ impl WikiIndex {
                 PageType::Redirect(target) => {
                     redirects.insert(into_canonical(page.title), into_canonical(target));
                 }
-                _ => {}
+                PageType::Special => {}
             }
             page_count += 1;
             if page_count.is_multiple_of(PROGRESS_INTERVAL as u64) {
@@ -168,7 +168,7 @@ impl WikiIndex {
                                 redirects
                                     .push((into_canonical(page.title), into_canonical(target)));
                             }
-                            _ => {}
+                            PageType::Special => {}
                         }
                     }
                     Ok((articles, redirects))

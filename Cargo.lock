@@ -771,7 +771,6 @@ dependencies = [
  "itoa",
  "memchr",
  "mimalloc",
- "once_cell",
  "postcard",
  "quick-xml",
  "ratatui",

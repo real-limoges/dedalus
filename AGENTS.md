@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This file provides guidance to coding agents (Claude Code, OpenCode) when working with code in this repository.
+This file provides guidance to coding agents when working with code in this repository.
 
 ## Project Overview
 
@@ -113,7 +113,7 @@ dedalus pipeline -i <path-to-dump.xml.bz2> -o <output-directory>
 dedalus extract -i <path-to-dump.xml.bz2> -o <output-directory>
 ```
 
-Takes the extraction flags above (`--limit`, `--checkpoint-interval`, `--resume`, `--no-cache`, `--clean`, `--multistream-index`) plus `--dry-run`, which writes nothing.
+Takes the extraction flags above (`--limit`, `--checkpoint-interval`, `--resume`, `--no-cache`, `--clean`, `--multistream-index`) plus `--dry-run`, which writes no output files; `--clean` still removes the output directory.
 
 ### Analytics
 
@@ -241,7 +241,7 @@ The CSVs are the hand-off between passes; the DuckDB file is a queryable copy of
 - `clap`: CLI
 - `csv`: CSV reading and writing
 - `serde` / `serde_json`: JSON lines in `content.jsonl`
-- `regex` / `once_cell`: lazily compiled regexes
+- `regex`: lazily compiled regexes
 - `memchr`: fast template scanning
 - `indicatif`: progress spinners
 - `tracing` / `tracing-subscriber`: logging

@@ -28,7 +28,6 @@ pub struct WikiPage {
     pub page_type: PageType,
     /// `None` in the indexing pass, and for redirects and pages outside namespace 0.
     pub text: Option<String>,
-    pub ns: Option<i32>,
     pub timestamp: Option<String>,
 }
 
@@ -183,7 +182,6 @@ mod tests {
             title: "Test".to_string(),
             page_type: PageType::Article,
             text: Some("Content".to_string()),
-            ns: None,
             timestamp: None,
         };
         assert!(matches!(page.page_type, PageType::Article));
@@ -196,7 +194,6 @@ mod tests {
             title: "Old Name".to_string(),
             page_type: PageType::Redirect("New Name".to_string()),
             text: None,
-            ns: None,
             timestamp: None,
         };
         match &page.page_type {
@@ -212,7 +209,6 @@ mod tests {
             title: "File:Example.jpg".to_string(),
             page_type: PageType::Special,
             text: None,
-            ns: None,
             timestamp: None,
         };
         assert!(matches!(page.page_type, PageType::Special));
@@ -225,7 +221,6 @@ mod tests {
             title: "A".to_string(),
             page_type: PageType::Article,
             text: Some("content".to_string()),
-            ns: None,
             timestamp: None,
         };
         let without_text = WikiPage {
@@ -233,7 +228,6 @@ mod tests {
             title: "B".to_string(),
             page_type: PageType::Article,
             text: None,
-            ns: None,
             timestamp: None,
         };
         assert!(with_text.text.is_some());

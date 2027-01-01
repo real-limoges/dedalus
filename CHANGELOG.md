@@ -17,8 +17,10 @@
 - Integration tests for exact edges, namespace exclusion, plain-text abstracts, crash-and-resume, exact limits, and extract through load into DuckDB.
 
 ### Changed
+- `--dry-run` and `--resume` are mutually exclusive; the CLI rejects the pair and the TUI refuses both checked.
 - Abstracts are plain text: links show their visible text, and file and category embeds, footnotes, comments and bold or italic quotes are removed.
 - SEE_ALSO edges are only links inside the article's "See also" section, which ends at the next level-2 heading.
+- Self-links are dropped after redirects are resolved, which moves PageRank, degree and community results.
 - Analytics uses LINKS_TO edges only.
   PageRank runs in f64 and spreads the rank of pages without outgoing links, so ranks sum to 1.
 - Community detection is named for what it is (`compute_label_propagation`, `LABEL_PROPAGATION_MAX_ITERATIONS`) and breaks ties by smallest label.

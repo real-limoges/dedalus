@@ -1,6 +1,6 @@
 //! Compile-time constants and CLI defaults.
 
-// -- Extraction constants --
+// Extraction constants
 
 pub const REDIRECT_MAX_DEPTH: u32 = 5;
 
@@ -20,7 +20,7 @@ pub const CHECKPOINT_INTERVAL: u32 = 10_000;
 /// Approximate; turns a chunk size in pages into a number of streams.
 pub const PAGES_PER_STREAM: usize = 100;
 
-// -- Buffer / capacity constants --
+// Buffer / capacity constants
 
 /// 128 KB.
 pub const CSV_WRITER_BUF_SIZE: usize = 128 * 1024;
@@ -38,7 +38,7 @@ pub const INDEX_INITIAL_ARTICLES: usize = 8_000_000;
 
 pub const INDEX_INITIAL_REDIRECTS: usize = 10_000_000;
 
-// -- Analytics constants --
+// Analytics constants
 
 pub const PAGERANK_ITERATIONS: u32 = 20;
 

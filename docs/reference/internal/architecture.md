@@ -23,6 +23,7 @@ The index is cached as `index.cache` in the output directory, keyed on the dump'
 **Extract** (`src/extract.rs`) reads every article again, with text, and writes eight CSVs (`nodes.csv` through `article_external_links.csv`) and `content.jsonl`.
 Wikitext is mined by `src/content.rs` (links, categories, images, external links, abstract, sections) and `src/infobox.rs` (every infobox).
 Link targets are resolved through the index; a link inside the article's "See also" section becomes a SEE_ALSO edge and any other link a LINKS_TO edge.
+A link that resolves to the article's own id is dropped.
 The dump is read in ordered chunks of `--checkpoint-interval` pages.
 Each chunk's pages are processed in parallel by `process_chunk`, which returns each article's rows and its blob serialized as JSON, in dump order.
 One writer, `OutputFiles`, then appends the rows to the CSVs and the blobs to `content.jsonl`, so two runs over the same dump write the same bytes.

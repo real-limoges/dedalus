@@ -111,10 +111,16 @@ pub struct DumpRelease {
     pub index: DumpFile,
 }
 
+/// Which dated release to fetch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DateChoice {
+    Latest,
+    On(DumpDate),
+}
+
 pub struct DownloadJob {
     pub output_dir: PathBuf,
-    /// Without one, the release `latest/` points at.
-    pub date: Option<DumpDate>,
+    pub date: DateChoice,
     /// Base URLs ending in `/`.
     pub mirrors: Vec<String>,
 }
@@ -131,8 +137,8 @@ pub fn run_download(job: &DownloadJob) -> Result<Downloaded> {
         .with_context(|| format!("creating {}", job.output_dir.display()))?;
 
     let agent = build_agent();
-    let checksums = fetch_checksums(&agent, &ChecksumOrigin::wikimedia(), job.date.as_ref())?;
-    let release = release_from_checksums(&checksums, job.date.as_ref())?;
+    let checksums = fetch_checksums(&agent, &ChecksumOrigin::wikimedia(), &job.date)?;
+    let release = release_from_checksums(&checksums, &job.date)?;
     info!(date = %release.date, "Downloading the multistream dump and index");
 
     let index = fetch_verified(&agent, job, &release.date, &release.index)?;
@@ -154,11 +160,11 @@ fn build_agent() -> Agent {
         .into()
 }
 
-fn checksums_url(origin: &ChecksumOrigin, date: Option<&DumpDate>) -> String {
+fn checksums_url(origin: &ChecksumOrigin, date: &DateChoice) -> String {
     let base = &origin.0;
     match date {
-        Some(date) => format!("{base}enwiki/{date}/enwiki-{date}-sha1sums.txt"),
-        None => format!("{base}enwiki/latest/enwiki-latest-sha1sums.txt"),
+        DateChoice::On(date) => format!("{base}enwiki/{date}/enwiki-{date}-sha1sums.txt"),
+        DateChoice::Latest => format!("{base}enwiki/latest/enwiki-latest-sha1sums.txt"),
     }
 }
 
@@ -166,11 +172,7 @@ fn file_url(mirror: &str, date: &DumpDate, name: &str) -> String {
     format!("{mirror}enwiki/{date}/{name}")
 }
 
-fn fetch_checksums(
-    agent: &Agent,
-    origin: &ChecksumOrigin,
-    date: Option<&DumpDate>,
-) -> Result<String> {
+fn fetch_checksums(agent: &Agent, origin: &ChecksumOrigin, date: &DateChoice) -> Result<String> {
     let url = checksums_url(origin, date);
     fetch_text(agent, &url).map_err(|cause| OriginUnreachable { url, cause }.into())
 }
@@ -210,12 +212,12 @@ fn is_sha1(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Without `date`, the list must name exactly one multistream dump.
-pub fn release_from_checksums(text: &str, date: Option<&DumpDate>) -> Result<DumpRelease> {
+/// Without a date, the list must name exactly one multistream dump.
+pub fn release_from_checksums(text: &str, date: &DateChoice) -> Result<DumpRelease> {
     let entries = parse_checksums(text)?;
     let date = match date {
-        Some(date) => date.clone(),
-        None => only_dump_date(&entries)?,
+        DateChoice::On(date) => date.clone(),
+        DateChoice::Latest => only_dump_date(&entries)?,
     };
     Ok(DumpRelease {
         dump: only_entry(&entries, &dump_name(&date))?,
@@ -495,7 +497,7 @@ mod tests {
 
     #[test]
     fn release_comes_from_the_one_dump_date_in_the_list() {
-        let release = release_from_checksums(&sample_list(), None).unwrap();
+        let release = release_from_checksums(&sample_list(), &DateChoice::Latest).unwrap();
         assert_eq!(release.date, date("20261101"));
         assert_eq!(release.dump.sha1, DUMP_SHA1);
         assert_eq!(release.index.sha1, INDEX_SHA1);
@@ -507,7 +509,8 @@ mod tests {
 
     #[test]
     fn an_explicit_date_must_be_in_the_list() {
-        let err = release_from_checksums(&sample_list(), Some(&date("20261120"))).unwrap_err();
+        let err =
+            release_from_checksums(&sample_list(), &DateChoice::On(date("20261120"))).unwrap_err();
         assert!(
             err.to_string().contains("no entry for enwiki-20261120"),
             "{err}"
@@ -520,9 +523,9 @@ mod tests {
             "{}{DUMP_SHA1}  enwiki-20261020-pages-articles-multistream.xml.bz2\n",
             sample_list()
         );
-        let err = release_from_checksums(&list, None).unwrap_err();
+        let err = release_from_checksums(&list, &DateChoice::Latest).unwrap_err();
         assert!(err.to_string().contains("pass --date"), "{err}");
-        assert!(release_from_checksums(&list, Some(&date("20261101"))).is_ok());
+        assert!(release_from_checksums(&list, &DateChoice::On(date("20261101"))).is_ok());
     }
 
     #[test]
@@ -596,7 +599,7 @@ mod tests {
     fn job(dir: &TempDir, mirror: String) -> DownloadJob {
         DownloadJob {
             output_dir: dir.path().to_path_buf(),
-            date: Some(date("20261101")),
+            date: DateChoice::On(date("20261101")),
             mirrors: vec![mirror],
         }
     }
@@ -684,7 +687,10 @@ mod tests {
     #[test]
     fn the_default_origin_is_wikimedia_not_a_mirror() {
         assert_eq!(
-            checksums_url(&ChecksumOrigin::wikimedia(), Some(&date("20261101"))),
+            checksums_url(
+                &ChecksumOrigin::wikimedia(),
+                &DateChoice::On(date("20261101"))
+            ),
             "https://dumps.wikimedia.org/enwiki/20261101/enwiki-20261101-sha1sums.txt"
         );
     }
@@ -693,14 +699,16 @@ mod tests {
     fn the_checksum_list_comes_from_the_origin() {
         let list: &'static str = sample_list().leak();
         let origin = ChecksumOrigin(serve(list.as_bytes(), 1));
-        let text = fetch_checksums(&build_agent(), &origin, Some(&date("20261101"))).unwrap();
+        let text =
+            fetch_checksums(&build_agent(), &origin, &DateChoice::On(date("20261101"))).unwrap();
         assert_eq!(text, list);
     }
 
     #[test]
     fn an_unreachable_origin_is_a_named_error() {
         let origin = ChecksumOrigin("http://127.0.0.1:9/".to_string());
-        let err = fetch_checksums(&build_agent(), &origin, Some(&date("20261101"))).unwrap_err();
+        let err = fetch_checksums(&build_agent(), &origin, &DateChoice::On(date("20261101")))
+            .unwrap_err();
         let unreachable = err
             .downcast_ref::<OriginUnreachable>()
             .expect("an OriginUnreachable");

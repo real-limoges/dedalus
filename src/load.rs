@@ -243,7 +243,8 @@ pub fn run_load(config: &LoadConfig) -> Result<LoadStats> {
     let tables = build_database(&tmp_path, output_dir, &specs)
         .with_context(|| format!("Failed to build {}", tmp_path.display()))?;
 
-    remove_database_files(&db_path)?;
+    // A stale .wal beside the old database would be replayed into the new one.
+    remove_wal(&db_path)?;
     fs::rename(&tmp_path, &db_path)
         .with_context(|| format!("Failed to move the database to {}", db_path.display()))?;
 
@@ -296,13 +297,17 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Also removes the `.wal` file.
 fn remove_database_files(path: &Path) -> Result<()> {
-    for file in [path.to_path_buf(), with_suffix(path, ".wal")] {
-        if file.exists() {
-            fs::remove_file(&file)
-                .with_context(|| format!("Failed to remove {}", file.display()))?;
-        }
+    if path.exists() {
+        fs::remove_file(path).with_context(|| format!("Failed to remove {}", path.display()))?;
+    }
+    remove_wal(path)
+}
+
+fn remove_wal(path: &Path) -> Result<()> {
+    let wal = with_suffix(path, ".wal");
+    if wal.exists() {
+        fs::remove_file(&wal).with_context(|| format!("Failed to remove {}", wal.display()))?;
     }
     Ok(())
 }
@@ -532,6 +537,27 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.path().join(DEFAULT_DB_FILE)).unwrap(),
             "keep me"
+        );
+    }
+
+    #[test]
+    fn replace_removes_a_stale_wal_and_swaps_the_database_in() {
+        let dir = TempDir::new().unwrap();
+        write_merged_csvs(dir.path());
+        let db = run_load(&config_for(&dir)).unwrap().db_path;
+        let wal = with_suffix(&db, ".wal");
+        std::fs::write(&wal, "stale").unwrap();
+
+        let replace = LoadConfig {
+            replace: true,
+            ..config_for(&dir)
+        };
+        run_load(&replace).unwrap();
+
+        assert!(!wal.exists());
+        assert_eq!(
+            query_strings(&db, "SELECT type FROM links ORDER BY src"),
+            vec!["LINKS_TO", "SEE_ALSO"]
         );
     }
 }

@@ -13,4 +13,4 @@ They are not committed; they stay in private notes.
 
 | File | Shows |
 |---|---|
-| `architecture.md` | The passes (index, extract, merge, analytics, load) and the files each one writes |
+| `architecture.md` | The passes (index, extract, analytics, infoboxes, load) and the files each one writes |

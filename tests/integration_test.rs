@@ -6,9 +6,9 @@ use bzip2::Compression;
 use bzip2::write::BzEncoder;
 use dedalus::analytics::{self, AnalyticsConfig};
 use dedalus::cache;
-use dedalus::checkpoint::{self, CheckpointManager, ResumePoint, RunIdentity};
+use dedalus::checkpoint::{self, CheckpointLoad, CheckpointManager, ResumePoint, RunIdentity};
 use dedalus::csv_util::CsvType;
-use dedalus::extract::{ExtractionConfig, run_extraction};
+use dedalus::extract::{ExtractMode, ExtractionConfig, Reading, run_extraction};
 use dedalus::index::WikiIndex;
 use dedalus::infobox_tables::{self, INFOBOX_FIELDS_FILE, INFOBOX_TARGETS_FILE, InfoboxConfig};
 use dedalus::load::{self, LoadConfig};
@@ -157,17 +157,24 @@ fn make_config<'a>(
     limit: Option<u64>,
     dry_run: bool,
 ) -> ExtractionConfig<'a> {
+    let mode = if dry_run {
+        ExtractMode::DryRun
+    } else {
+        ExtractMode::Fresh {
+            checkpoint_mgr: CheckpointManager::new(
+                RunIdentity::of(input_path, output_dir, false).unwrap(),
+            ),
+        }
+    };
     ExtractionConfig {
         input_path,
         output_dir,
         index,
         limit,
-        dry_run,
         // Two pages per chunk, so the fixture spans several chunks.
         chunk_pages: 2,
-        resume_from: None,
-        checkpoint_mgr: None,
-        multistream_ranges: None,
+        mode,
+        reading: Reading::Sequential,
     }
 }
 
@@ -210,17 +217,6 @@ fn parser_reads_text_when_not_skipped() {
             .unwrap()
             .contains("systems programming language")
     );
-}
-
-#[test]
-fn parser_reads_namespace() {
-    let tmp = create_bz2_xml(sample_xml());
-    let reader = WikiReader::new(tmp.path().to_str().unwrap(), true).unwrap();
-    let pages: Vec<_> = reader.collect();
-
-    assert_eq!(pages[0].ns, Some(0)); // Article
-    assert_eq!(pages[3].ns, Some(6)); // File
-    assert_eq!(pages[4].ns, Some(14)); // Category
 }
 
 #[test]
@@ -845,9 +841,7 @@ fn resume_after_a_crash_matches_an_uninterrupted_run() {
     let dir = TempDir::new().unwrap();
     let out = dir.path().to_str().unwrap();
     let identity = RunIdentity::of(input, out, false).unwrap();
-    let mgr = CheckpointManager::new(identity.clone());
-    let mut first = make_config(input, out, &index, Some(9), false);
-    first.checkpoint_mgr = Some(&mgr);
+    let first = make_config(input, out, &index, Some(9), false);
     run_extraction(&first).unwrap();
 
     // A crash mid-write also leaves a torn last row.
@@ -859,15 +853,22 @@ fn resume_after_a_crash_matches_an_uninterrupted_run() {
         file.write_all(b"99,Torn").unwrap();
     }
 
-    let cp = checkpoint::load_if_valid(&identity).unwrap().unwrap();
+    let cp = match checkpoint::load_if_valid(&identity).unwrap() {
+        CheckpointLoad::Valid(checkpoint) => checkpoint,
+        other => panic!("expected a valid checkpoint, got {other:?}"),
+    };
     assert_eq!(cp.resume_point, ResumePoint::AfterPages(8));
     // Counts the eight pages on disk, not the ninth a worker was processing.
     assert_eq!(cp.stats.articles_processed, 8);
     assert_eq!(cp.stats.blobs_written, 8);
 
-    let mut second = make_config(input, out, &index, None, false);
-    second.resume_from = Some(&cp);
-    second.checkpoint_mgr = Some(&mgr);
+    let second = ExtractionConfig {
+        mode: ExtractMode::Resume {
+            checkpoint: cp,
+            checkpoint_mgr: CheckpointManager::new(identity),
+        },
+        ..make_config(input, out, &index, None, false)
+    };
     let stats = run_extraction(&second).unwrap();
 
     assert_eq!(stats.articles(), 20);

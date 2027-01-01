@@ -1,6 +1,4 @@
-# Every check dedalus runs, in one place. The pre-push hook and CI call these
-# recipes rather than repeating the commands. `just` with no arguments lists
-# them.
+# Every check dedalus runs; the pre-push hook and CI call these recipes.
 
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
@@ -10,19 +8,15 @@ msrv := `sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml`
 default:
     @just --list
 
-# Everything here is fast and needs no network beyond the advisory database.
-# The release build and the MSRV check are left to CI.
 # Lint, dependency checks and tests: what runs before every push.
 pre-push: lint deny test
 
-# Formatting, clippy and unused dependencies. Compiles, but runs nothing.
+# Formatting, clippy and unused dependencies.
 lint:
     cargo fmt --all -- --check
     cargo clippy --all-targets --locked -- -D warnings
     cargo machete
 
-# nextest does not run doc tests, so `cargo test --doc` follows it.
-# CI passes `ci`, a nextest profile that reports every failure.
 # Unit and integration tests under nextest, then doc tests.
 test profile="default":
     cargo nextest run --locked --profile {{ profile }}
@@ -37,8 +31,6 @@ msrv:
     rustup toolchain install {{ msrv }} --profile minimal --no-self-update
     cargo +{{ msrv }} check --all-targets --locked
 
-# Unit tests always build with unwinding, so this is the only check of the
-# shipped profile (panic = 'abort', no overflow checks, LTO).
 # The release binary end to end on a tiny dump: extract, analytics, load.
 smoke:
     #!/usr/bin/env bash

@@ -101,13 +101,29 @@ dedalus pipeline -i <dump.xml.bz2> -o <output-dir> [OPTIONS]
 
 The pipeline always replaces the DuckDB file, since it has just rewritten the CSVs the file mirrors.
 
+### `download`: Fetch a Dump
+
+Fetches one dated multistream dump and its index from Wikimedia, checking both against its SHA-1 list.
+
+```bash
+dedalus download -o <output-dir> [OPTIONS]
+```
+
+| Flag | Description | Default |
+|------|-------------|---------|
+| `-o, --output` | Directory to download the dump and index into | Required |
+| `--date <YYYYMMDD>` | Dump date | The release `latest/` points at |
+| `--mirror <url>` | Mirror base URL, ending in `/`, to use instead of the built-in list | Wikimedia |
+
+An interrupted download resumes from its `.part` file and is renamed only once its SHA-1 matches the list.
+
 ### `extract`: CSV and JSON Extraction
 
 ```bash
 dedalus extract -i <dump.xml.bz2> -o <output-dir> [OPTIONS]
 ```
 
-Takes the same extraction flags as `pipeline` (`--limit`, `--checkpoint-interval`, `--resume`, `--no-cache`, `--clean`, `--multistream-index`), plus `--dry-run`, which writes nothing.
+Takes the same extraction flags as `pipeline` (`--limit`, `--checkpoint-interval`, `--resume`, `--no-cache`, `--clean`, `--multistream-index`), plus `--dry-run`, which writes no output files; `--clean` still removes the output directory.
 
 Extraction writes one file per CSV type (`nodes.csv`, `edges.csv`, ...), with rows in dump order, so two runs over the same dump write the same bytes.
 It reads the dump in chunks of `--checkpoint-interval` pages.

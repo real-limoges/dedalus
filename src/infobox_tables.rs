@@ -223,15 +223,17 @@ where
 /// rather than rebuilding an index that would not match.
 fn load_index(config: &InfoboxConfig) -> Result<WikiIndex> {
     let cache_path = cache::cache_path(&config.output_dir);
-    cache::try_load_index(&cache_path, &config.input)?.with_context(|| {
-        format!(
-            "{} is missing or was not built from {}; run 'dedalus extract -i {} -o {}' first",
+    match cache::try_load_index(&cache_path, &config.input)? {
+        cache::CacheLoad::Loaded(index) => Ok(index),
+        outcome => anyhow::bail!(
+            "{} is missing or was not built from {} ({}); run 'dedalus extract -i {} -o {}' first",
             cache_path.display(),
             config.input,
+            outcome.reason(),
             config.input,
             config.output_dir
-        )
-    })
+        ),
+    }
 }
 
 fn read_article_ids(output_dir: &str) -> Result<FxHashSet<u32>> {

@@ -2,38 +2,39 @@
 
 use crate::title::{is_namespace_link, normalize_title};
 use memchr::memchr2;
-use once_cell::sync::Lazy;
 use regex::Regex;
 use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::LazyLock;
 
 // LINK_REGEX and CATEGORY_REGEX exclude `[` and `]`, so `[[File:X.jpg|See [[Rust]] here]]`
 // cannot swallow the inner `[[Rust]]`. IMAGE_REGEX's caption may contain `[`; only the name is used.
 
-static CATEGORY_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)\[\[\s*Category\s*:([^|\[\]]+?)(?:\|[^\[\]]*)?\]\]").unwrap());
+static CATEGORY_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\[\[\s*Category\s*:([^|\[\]]+?)(?:\|[^\[\]]*)?\]\]").unwrap()
+});
 
-static SECTION_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?m)^(={2,})\s*(.+?)\s*={2,}\s*$").unwrap());
+static SECTION_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^(={2,})\s*(.+?)\s*={2,}\s*$").unwrap());
 
-static IMAGE_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)\[\[(?:File|Image):([^|\]]+?)(?:\|[^\]]*)*\]\]").unwrap());
+static IMAGE_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\[\[(?:File|Image):([^|\]]+?)(?:\|[^\]]*)*\]\]").unwrap());
 
-static EXTERNAL_LINK_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\[(https?://\S+?)(?:\s[^\]]+)?\]").unwrap());
+static EXTERNAL_LINK_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[(https?://\S+?)(?:\s[^\]]+)?\]").unwrap());
 
-static DISAMBIG_REGEX: Lazy<Regex> = Lazy::new(|| {
+static DISAMBIG_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     // The name must end at `|` or `}}`, so `{{Disambiguation needed}}` does not match.
     Regex::new(r"(?i)\{\{\s*(?:disambig(?:uation)?|dab|hndis|geodis|disamb|surname|given name|human name disambiguation|place name disambiguation|hospital disambiguation|airport disambiguation|letter-numbercombdisambig|school disambiguation|road disambiguation|biology disambiguation|taxonomy disambiguation|species latin name disambiguation|mathematical disambiguation|chemistry disambiguation|music disambiguation)\s*[|}]").unwrap()
 });
 
-static SEE_ALSO_HEADER: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?mi)^={2,}\s*See\s+also\s*={2,}\s*$").unwrap());
+static SEE_ALSO_HEADER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?mi)^={2,}\s*See\s+also\s*={2,}\s*$").unwrap());
 
-static LEVEL_TWO_HEADING: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?m)^==[^=]").unwrap());
+static LEVEL_TWO_HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^==[^=]").unwrap());
 
-pub static LINK_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\[\[([^|\[\]]+?)(?:\|[^\[\]]*)?\]\]").unwrap());
+pub static LINK_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[\[([^|\[\]]+?)(?:\|[^\[\]]*)?\]\]").unwrap());
 
 // Group 1 of these regexes ends at the first `|` or `]`, so slicing a plain match
 // gives the capture's text without the slower capture engine.
@@ -65,15 +66,16 @@ pub fn article_links(text: &str) -> impl Iterator<Item = (usize, Cow<'_, str>)> 
     })
 }
 
-static HTML_COMMENT_REGEX: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
+static HTML_COMMENT_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->").unwrap());
 
 /// Self-closing `<ref/>` comes first, so it is never read as a paired `<ref>` opening.
-static REF_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?is)<ref\b[^>]*/>|<ref\b[^>]*>.*?</ref\s*>").unwrap());
+static REF_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<ref\b[^>]*/>|<ref\b[^>]*>.*?</ref\s*>").unwrap());
 
 /// `[https://example.org label]`; group 1 is the label.
-static BRACKETED_URL_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"\[(?:https?:)?//[^\s\]]+(?:\s+([^\]]*))?\]").unwrap());
+static BRACKETED_URL_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[(?:https?:)?//[^\s\]]+(?:\s+([^\]]*))?\]").unwrap());
 
 /// The lead section, before the first heading, as plain text.
 #[must_use]

@@ -98,7 +98,6 @@ impl PageFields {
             title,
             page_type,
             text: self.text,
-            ns: self.ns,
             timestamp: self.timestamp,
         })
     }

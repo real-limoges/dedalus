@@ -38,6 +38,17 @@ impl Default for AnalyticsConfig {
     }
 }
 
+pub fn parse_damping(text: &str) -> Result<f64, String> {
+    let value = text
+        .parse::<f64>()
+        .map_err(|_| "damping factor must be a number".to_string())?;
+    if value > 0.0 && value < 1.0 {
+        Ok(value)
+    } else {
+        Err("damping factor must be greater than 0 and less than 1".to_string())
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct AnalyticsStats {
     pub node_count: usize,
@@ -133,7 +144,7 @@ pub fn run_analytics(config: &AnalyticsConfig) -> Result<AnalyticsStats> {
     })
 }
 
-// -- Building the graph -------------------------------------------------------
+// Building the graph
 
 /// Reads edges twice (count, then fill) so no per-node `Vec` is ever held.
 fn build_graph(output_dir: &str) -> Result<GraphBuild> {
@@ -296,7 +307,7 @@ fn prefix_sums(degrees: &[u32]) -> Vec<usize> {
         .collect()
 }
 
-// -- PageRank -----------------------------------------------------------------
+// PageRank
 
 struct PageRank {
     ranks: Vec<f64>,
@@ -363,7 +374,7 @@ fn compute_pagerank(graph: &CsrGraph, damping: f64, max_iterations: u32, epsilon
     }
 }
 
-// -- Communities and degree ---------------------------------------------------
+// Communities and degree
 
 /// Synchronous: each pass reads only the previous pass's labels.
 /// The self vote stops two linked nodes from swapping labels forever.
@@ -417,7 +428,7 @@ fn compute_degrees(graph: &CsrGraph) -> Vec<u32> {
         .collect()
 }
 
-// -- Output -------------------------------------------------------------------
+// Output
 
 fn write_analytics(
     output_dir: &str,
@@ -709,5 +720,13 @@ mod tests {
         };
         let err = run_analytics(&config).unwrap_err();
         assert!(err.to_string().contains("nodes.csv found"));
+    }
+
+    #[test]
+    fn parse_damping_requires_a_value_strictly_between_zero_and_one() {
+        assert!(parse_damping("0.85").is_ok());
+        for bad in ["0", "1", "-0.1", "1.5", "x", "NaN", "inf"] {
+            assert!(parse_damping(bad).is_err(), "{bad} should be rejected");
+        }
     }
 }
