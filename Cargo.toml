@@ -2,9 +2,9 @@
 name = "dedalus"
 version = "0.1.0"
 edition = "2024"
-description = "A Rust pipeline that extracts Wikipedia dumps into graph CSVs, JSON blobs and graph analytics"
+description = "A Rust pipeline that extracts Wikipedia dumps into graph CSVs, article content as JSON lines, and graph analytics"
 repository = "https://github.com/real-limoges/dedalus"
-license = "MIT"
+license = "BSD-2-Clause"
 authors = ["Real Limoges"]
 keywords = ["wikipedia", "graph", "extraction", "pagerank"]
 categories = ["command-line-utilities"]
@@ -17,14 +17,14 @@ bzip2 = "0.6.1"
 clap = { version = "4.6.0", features = ["derive"] }
 crossterm = "0.29.0"
 csv = "1.4.0"
-dashmap = "6"
 duckdb = "1.20000.1"
 indicatif = "0.18.4"
 itoa = "1"
 memchr = "2"
 mimalloc = "0.1"
-once_cell = "1.21.4"
-postcard = { version = "1.2.0", default-features = false, features = ["use-std"] }
+postcard = { version = "1.2.0", default-features = false, features = [
+  "use-std",
+] }
 quick-xml = "0.42"
 ratatui = "0.30.0"
 rayon = "1.11.0"
@@ -32,8 +32,11 @@ regex = "1.12.3"
 rustc-hash = "2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
+sha1 = "0.11.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# No gzip: a transparently decompressed body would break Range resumes.
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,8 +1,4 @@
-//! Interactive terminal UI for configuring and monitoring Dedalus operations.
-//!
-//! Provides a form-based interface for extract, merge-csvs, analytics, and load
-//! operations with real-time progress monitoring, live extraction stats, and log
-//! streaming. Built on `ratatui` and `crossterm`.
+//! Interactive terminal UI: a form per operation, then live stats and the log while it runs.
 
 pub mod app;
 pub mod event;
@@ -20,23 +16,17 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::extract::ExtractionEnd;
-use app::{App, Operation, Screen};
+use app::{App, JobFinished, Notice, Operation, Outcome, Screen, WorkerOutcome, WorkerState};
 use event::{AppEvent, EventHandler};
 use logging::TuiLogLayer;
 
-/// Launches the interactive TUI, taking over the terminal until the user quits.
-///
-/// Sets up a `tracing` subscriber that captures log output into a shared buffer
-/// (displayed in the TUI's log panel), initializes the `ratatui` alternate screen,
-/// and runs the main event loop.
 pub fn run_tui() -> Result<()> {
-    // Set up TUI log capture
     let logs: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
     let log_layer = TuiLogLayer::new(Arc::clone(&logs));
 
@@ -45,15 +35,13 @@ pub fn run_tui() -> Result<()> {
         .with(log_layer)
         .init();
 
-    // Restore the terminal before any panic message is printed, so a panic
-    // (which aborts in release builds) does not leave the shell in raw mode.
+    // A panic aborts in release builds; restore first so the shell is not left in raw mode.
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_terminal();
         previous_hook(info);
     }));
 
-    // Set up terminal
     terminal::enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
@@ -71,7 +59,7 @@ pub fn run_tui() -> Result<()> {
     result
 }
 
-/// Leaves raw mode and the alternate screen. Safe to call more than once.
+/// Safe to call more than once.
 fn restore_terminal() {
     let _ = terminal::disable_raw_mode();
     let _ = execute!(io::stdout(), LeaveAlternateScreen);
@@ -91,20 +79,20 @@ fn run_app(
                     return Ok(());
                 }
 
-                let quit = match app.screen {
-                    Screen::Config => handle_config_key(app, key.code),
-                    Screen::Progress => {
-                        handle_progress_key(app, key.code);
-                        false
-                    }
-                    Screen::Done => handle_done_key(app, key.code),
+                let quit = if matches!(&app.screen, Screen::Config) {
+                    handle_config_key(app, key.code)
+                } else if matches!(&app.screen, Screen::Progress { .. }) {
+                    handle_progress_key(app, key.code);
+                    false
+                } else {
+                    handle_done_key(app, key.code)
                 };
                 if quit {
                     return Ok(());
                 }
             }
             AppEvent::Tick => {
-                if app.screen == Screen::Progress {
+                if matches!(&app.screen, Screen::Progress { .. }) {
                     handle_tick(app);
                 }
             }
@@ -112,10 +100,7 @@ fn run_app(
     }
 }
 
-/// Handles a key on the config screen. Returns `true` to quit.
-///
-/// Esc always quits; `q` quits only when the selected field is not a text
-/// field, so a path such as `/data/qwiki` can be typed.
+/// Returns `true` to quit. `q` quits only outside a text field, so a path like `/data/qwiki` can be typed.
 fn handle_config_key(app: &mut App, code: KeyCode) -> bool {
     match code {
         KeyCode::Esc => return true,
@@ -125,14 +110,14 @@ fn handle_config_key(app: &mut App, code: KeyCode) -> bool {
             let current = ops.iter().position(|&op| op == app.operation).unwrap_or(0);
             app.operation = ops[(current + 1) % ops.len()];
             app.field_index = 0;
-            app.error_message = None;
+            app.notice = Notice::Ready;
         }
         KeyCode::BackTab => {
             let ops = Operation::all();
             let current = ops.iter().position(|&op| op == app.operation).unwrap_or(0);
             app.operation = ops[(current + ops.len() - 1) % ops.len()];
             app.field_index = 0;
-            app.error_message = None;
+            app.notice = Notice::Ready;
         }
         KeyCode::Up => {
             if app.field_index > 0 {
@@ -149,15 +134,16 @@ fn handle_config_key(app: &mut App, code: KeyCode) -> bool {
             if app.current_field_is_checkbox() {
                 app.toggle_checkbox();
             } else {
-                // Try to run
                 match app.validate() {
                     Ok(()) => {
-                        app.error_message = None;
-                        app.screen = Screen::Progress;
+                        app.notice = Notice::Ready;
+                        app.screen = Screen::Progress {
+                            started: Instant::now(),
+                        };
                         runner::start_operation(app);
                     }
                     Err(e) => {
-                        app.error_message = Some(e);
+                        app.notice = Notice::Invalid(e);
                     }
                 }
             }
@@ -208,8 +194,7 @@ fn handle_done_key(app: &mut App, code: KeyCode) -> bool {
         KeyCode::Char('q') | KeyCode::Esc => true,
         KeyCode::Char('r') => {
             app.screen = Screen::Config;
-            app.error_message = None;
-            app.status_message = "Ready".to_string();
+            app.notice = Notice::Ready;
             false
         }
         _ => false,
@@ -217,27 +202,63 @@ fn handle_done_key(app: &mut App, code: KeyCode) -> bool {
 }
 
 fn handle_tick(app: &mut App) {
-    if !app.worker_done.load(Ordering::Acquire) {
-        return;
-    }
-    app.screen = Screen::Done;
-    let report = runner::take_extract_report(app);
-    let failed = app.worker_error.lock().map(|e| e.is_some()).unwrap_or(true);
-    if failed {
-        return;
-    }
-    app.done_message = match (app.operation, report.map(|r| r.end)) {
-        (Operation::Extract, Some(ExtractionEnd::Cancelled)) => {
+    let worker_outcome = match app.worker.lock() {
+        Ok(mut state) => match std::mem::replace(&mut *state, WorkerState::Running) {
+            WorkerState::Running => return,
+            WorkerState::Done(outcome) => outcome,
+        },
+        Err(_) => WorkerOutcome::Failed("The worker state is poisoned".to_string()),
+    };
+    let outcome = match worker_outcome {
+        WorkerOutcome::Failed(message) => Outcome::Failed(message),
+        WorkerOutcome::Completed(JobFinished::Extract(report)) => {
+            app.indexing_secs = report.indexing_secs;
+            app.extraction_secs = report.extraction_secs;
+            match report.end {
+                ExtractionEnd::Completed => Outcome::Completed,
+                ExtractionEnd::Cancelled => Outcome::Canceled,
+            }
+        }
+        WorkerOutcome::Completed(JobFinished::Other) => Outcome::Completed,
+    };
+    app.done_message = done_message(app.operation, &outcome);
+    app.screen = Screen::Done(outcome);
+}
+
+/// A failed run has none; its error is in the outcome.
+fn done_message(operation: Operation, outcome: &Outcome) -> String {
+    match (outcome, operation) {
+        (Outcome::Failed(_), _) => String::new(),
+        (Outcome::Canceled, _) => {
             "Extraction canceled; check Resume to continue from the last checkpoint".to_string()
         }
-        (Operation::Extract, _) => "Extraction completed successfully".to_string(),
-        (Operation::Analytics, _) => {
-            format!(
-                "Analytics completed successfully; results in {}",
-                crate::analytics::ANALYTICS_FILE
-            )
+        (Outcome::Completed, Operation::Extract) => "Extraction completed successfully".to_string(),
+        (Outcome::Completed, Operation::Analytics) => format!(
+            "Analytics completed successfully; results in {}",
+            crate::analytics::ANALYTICS_FILE
+        ),
+        (Outcome::Completed, Operation::Infoboxes) => format!(
+            "Infoboxes flattened into {} and {}",
+            crate::infobox_tables::INFOBOX_FIELDS_FILE,
+            crate::infobox_tables::INFOBOX_TARGETS_FILE
+        ),
+        (Outcome::Completed, Operation::Load) => "DuckDB load completed successfully".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_run_has_no_summary_line() {
+        for &operation in Operation::all() {
+            assert!(done_message(operation, &Outcome::Failed("boom".to_string())).is_empty());
         }
-        (Operation::Load, _) => "DuckDB load completed successfully".to_string(),
-        (Operation::MergeCsvs, _) => "CSV merge completed successfully".to_string(),
-    };
+    }
+
+    #[test]
+    fn a_canceled_extraction_says_how_to_resume() {
+        assert!(done_message(Operation::Extract, &Outcome::Canceled).contains("Resume"));
+    }
 }

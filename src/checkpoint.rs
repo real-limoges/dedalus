@@ -1,13 +1,6 @@
-//! Extraction checkpoints for resumable processing.
-//!
-//! Extraction reads the dump in chunks and saves a checkpoint after each chunk
-//! has been fully written and flushed. A checkpoint records how far into the
-//! dump the run got (`ResumePoint`) and the length of every CSV file at that
-//! moment. Resuming cuts each CSV back to its recorded length, discarding any
-//! rows written after the checkpoint, and continues from the resume point, so
-//! no page is skipped and none is written twice.
-//!
-//! Checkpoints are written atomically and removed when a run completes.
+//! Extraction checkpoints, saved after each chunk is flushed.
+//! Resuming truncates each CSV and `content.jsonl` to its recorded length, then continues from the
+//! `ResumePoint`, so no page is skipped or written twice.
 
 use crate::atomic_file::write_atomically;
 use crate::config::CHECKPOINT_VERSION;
@@ -17,9 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
-/// Serializable snapshot of extraction counters for checkpoint persistence.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CheckpointStats {
     pub articles_processed: u64,
@@ -37,35 +29,22 @@ pub struct CheckpointStats {
 /// How far into the dump a run has fully written its output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResumePoint {
-    /// Reading a standard dump front to back: this many pages are done.
     AfterPages(u64),
-    /// Reading a multistream dump: the first this-many streams are done.
     AfterStreams(usize),
 }
 
-/// What a checkpoint belongs to. A checkpoint is only used by a run with an
-/// identical identity: same dump (path, size and modification time), same
-/// output directory, same sharding, and same reading mode.
+/// A checkpoint is used only by a run with an identical identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunIdentity {
     pub input_path: String,
     pub input_mtime: u64,
     pub input_size: u64,
     pub output_dir: String,
-    pub shard_count: u32,
-    pub csv_shards: u32,
     pub multistream: bool,
 }
 
 impl RunIdentity {
-    /// Describes a run over `input_path`, reading the dump's size and mtime.
-    pub fn of(
-        input_path: &str,
-        output_dir: &str,
-        shard_count: u32,
-        csv_shards: u32,
-        multistream: bool,
-    ) -> Result<Self> {
+    pub fn of(input_path: &str, output_dir: &str, multistream: bool) -> Result<Self> {
         let metadata = fs::metadata(input_path)
             .with_context(|| format!("Failed to get metadata for: {}", input_path))?;
         let input_mtime = metadata
@@ -79,74 +58,77 @@ impl RunIdentity {
             input_mtime,
             input_size: metadata.len(),
             output_dir: output_dir.to_string(),
-            shard_count,
-            csv_shards,
             multistream,
         })
     }
 }
 
-/// A saved extraction checkpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Checkpoint {
     pub version: u32,
     pub identity: RunIdentity,
     pub resume_point: ResumePoint,
-    /// Pages read from the start of the dump, for `--limit`.
+    /// Counted from the start of the dump, for `--limit`.
     pub pages_read: u64,
-    /// Every CSV file's name and byte length when the checkpoint was taken.
-    pub csv_lengths: Vec<(String, u64)>,
+    /// The eight CSVs and `content.jsonl`.
+    pub file_lengths: Vec<(String, u64)>,
     pub stats: CheckpointStats,
 }
 
-/// Returns the path to the checkpoint file for a given output directory.
 #[must_use]
 pub fn checkpoint_path(output_dir: &str) -> PathBuf {
     Path::new(output_dir).join("checkpoint.bin")
 }
 
-/// Loads the checkpoint in the output directory if it belongs to this run.
-pub fn load_if_valid(identity: &RunIdentity) -> Result<Option<Checkpoint>> {
+/// What `load_if_valid` found at the checkpoint path.
+#[derive(Debug)]
+pub enum CheckpointLoad {
+    Valid(Checkpoint),
+    Missing,
+    Corrupt(String),
+    TrailingBytes(usize),
+    VersionMismatch { saved: u32, current: u32 },
+    OtherRun,
+}
+
+impl CheckpointLoad {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            CheckpointLoad::Valid(_) => "valid",
+            CheckpointLoad::Missing => "missing",
+            CheckpointLoad::Corrupt(_) => "corrupt",
+            CheckpointLoad::TrailingBytes(_) => "trailing bytes",
+            CheckpointLoad::VersionMismatch { .. } => "version mismatch",
+            CheckpointLoad::OtherRun => "different run",
+        }
+    }
+}
+
+pub fn load_if_valid(identity: &RunIdentity) -> Result<CheckpointLoad> {
     let path = checkpoint_path(&identity.output_dir);
     if !path.exists() {
-        return Ok(None);
+        return Ok(CheckpointLoad::Missing);
     }
 
-    // Decoding from the whole file bounds every length prefix by the file's
-    // size, so a corrupt checkpoint cannot ask for an outsized allocation.
+    // postcard's try_take_n checks a length prefix against the bytes left,
+    // and serde's size_hint::cautious caps the allocation.
     let bytes = fs::read(&path).context("Failed to read checkpoint file")?;
 
     let checkpoint: Checkpoint = match postcard::take_from_bytes(&bytes) {
         Ok((c, [])) => c,
-        Ok((_, rest)) => {
-            warn!(
-                trailing_bytes = rest.len(),
-                "Checkpoint file has bytes after the checkpoint"
-            );
-            return Ok(None);
-        }
-        Err(e) => {
-            warn!(error = %e, "Checkpoint file is corrupt or from an older version");
-            return Ok(None);
-        }
+        Ok((_, rest)) => return Ok(CheckpointLoad::TrailingBytes(rest.len())),
+        Err(e) => return Ok(CheckpointLoad::Corrupt(e.to_string())),
     };
 
     if checkpoint.version != CHECKPOINT_VERSION {
-        info!(
-            saved = checkpoint.version,
-            current = CHECKPOINT_VERSION,
-            "Checkpoint version mismatch"
-        );
-        return Ok(None);
+        return Ok(CheckpointLoad::VersionMismatch {
+            saved: checkpoint.version,
+            current: CHECKPOINT_VERSION,
+        });
     }
 
     if checkpoint.identity != *identity {
-        info!(
-            saved = ?checkpoint.identity,
-            current = ?identity,
-            "Checkpoint belongs to a different run"
-        );
-        return Ok(None);
+        return Ok(CheckpointLoad::OtherRun);
     }
 
     info!(
@@ -154,10 +136,9 @@ pub fn load_if_valid(identity: &RunIdentity) -> Result<Option<Checkpoint>> {
         articles = checkpoint.stats.articles_processed,
         "Loaded valid checkpoint"
     );
-    Ok(Some(checkpoint))
+    Ok(CheckpointLoad::Valid(checkpoint))
 }
 
-/// Removes the checkpoint file for the given output directory.
 pub fn clear(output_dir: &str) -> Result<()> {
     let path = checkpoint_path(output_dir);
     if path.exists() {
@@ -168,8 +149,7 @@ pub fn clear(output_dir: &str) -> Result<()> {
     Ok(())
 }
 
-/// Saves checkpoints for one run.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CheckpointManager {
     identity: RunIdentity,
 }
@@ -180,13 +160,12 @@ impl CheckpointManager {
         Self { identity }
     }
 
-    /// Writes a checkpoint. Call only after every row and blob up to
-    /// `resume_point` has been written and flushed.
+    /// Call only after everything up to `resume_point` is written and flushed.
     pub fn save(
         &self,
         resume_point: ResumePoint,
         pages_read: u64,
-        csv_lengths: Vec<(String, u64)>,
+        file_lengths: Vec<(String, u64)>,
         stats: &ExtractionStats,
     ) -> Result<()> {
         let checkpoint = Checkpoint {
@@ -194,7 +173,7 @@ impl CheckpointManager {
             identity: self.identity.clone(),
             resume_point,
             pages_read,
-            csv_lengths,
+            file_lengths,
             stats: stats.to_checkpoint(),
         };
 
@@ -208,7 +187,6 @@ impl CheckpointManager {
         Ok(())
     }
 
-    /// Removes the checkpoint file (called after successful extraction).
     pub fn clear(&self) -> Result<()> {
         clear(&self.identity.output_dir)
     }
@@ -228,8 +206,8 @@ mod tests {
         path
     }
 
-    fn identity(input: &Path, output: &str, shard_count: u32) -> RunIdentity {
-        RunIdentity::of(input.to_str().unwrap(), output, shard_count, 1, false).unwrap()
+    fn identity(input: &Path, output: &str) -> RunIdentity {
+        RunIdentity::of(input.to_str().unwrap(), output, false).unwrap()
     }
 
     fn save_sample(id: &RunIdentity, stats: &ExtractionStats) {
@@ -250,18 +228,21 @@ mod tests {
     }
 
     #[test]
-    fn load_if_valid_returns_none_when_no_checkpoint() {
+    fn missing_checkpoint_is_reported() {
         let dir = TempDir::new().unwrap();
         let input_path = create_test_input(&dir);
-        let id = identity(&input_path, dir.path().to_str().unwrap(), 1000);
-        assert!(load_if_valid(&id).unwrap().is_none());
+        let id = identity(&input_path, dir.path().to_str().unwrap());
+        assert!(matches!(
+            load_if_valid(&id).unwrap(),
+            CheckpointLoad::Missing
+        ));
     }
 
     #[test]
     fn checkpoint_manager_save_and_load() {
         let dir = TempDir::new().unwrap();
         let input_path = create_test_input(&dir);
-        let id = identity(&input_path, dir.path().to_str().unwrap(), 1000);
+        let id = identity(&input_path, dir.path().to_str().unwrap());
 
         let stats = ExtractionStats::new();
         stats.inc_articles();
@@ -269,10 +250,13 @@ mod tests {
         stats.add_edges(10);
         save_sample(&id, &stats);
 
-        let loaded = load_if_valid(&id).unwrap().unwrap();
+        let loaded = match load_if_valid(&id).unwrap() {
+            CheckpointLoad::Valid(checkpoint) => checkpoint,
+            other => panic!("expected a valid checkpoint, got {other:?}"),
+        };
         assert_eq!(loaded.resume_point, ResumePoint::AfterPages(42));
         assert_eq!(loaded.pages_read, 42);
-        assert_eq!(loaded.csv_lengths, vec![("nodes.csv".to_string(), 100)]);
+        assert_eq!(loaded.file_lengths, vec![("nodes.csv".to_string(), 100)]);
         assert_eq!(loaded.stats.articles_processed, 2);
         assert_eq!(loaded.stats.edges_extracted, 10);
     }
@@ -282,31 +266,17 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let input_path = create_test_input(&dir);
         let output_dir = dir.path().to_str().unwrap();
-        save_sample(
-            &identity(&input_path, output_dir, 1000),
-            &ExtractionStats::new(),
-        );
+        save_sample(&identity(&input_path, output_dir), &ExtractionStats::new());
 
         // A different size is caught even within the same mtime second.
         let mut file = File::create(&input_path).unwrap();
         writeln!(file, "modified content that is longer").unwrap();
 
-        let id = identity(&input_path, output_dir, 1000);
-        assert!(load_if_valid(&id).unwrap().is_none());
-    }
-
-    #[test]
-    fn checkpoint_invalidated_by_shard_count_change() {
-        let dir = TempDir::new().unwrap();
-        let input_path = create_test_input(&dir);
-        let output_dir = dir.path().to_str().unwrap();
-        save_sample(
-            &identity(&input_path, output_dir, 1000),
-            &ExtractionStats::new(),
-        );
-
-        let id = identity(&input_path, output_dir, 500);
-        assert!(load_if_valid(&id).unwrap().is_none());
+        let id = identity(&input_path, output_dir);
+        assert!(matches!(
+            load_if_valid(&id).unwrap(),
+            CheckpointLoad::OtherRun
+        ));
     }
 
     #[test]
@@ -314,14 +284,14 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let input_path = create_test_input(&dir);
         let output_dir = dir.path().to_str().unwrap();
-        save_sample(
-            &identity(&input_path, output_dir, 1000),
-            &ExtractionStats::new(),
-        );
+        save_sample(&identity(&input_path, output_dir), &ExtractionStats::new());
 
-        let mut id = identity(&input_path, output_dir, 1000);
+        let mut id = identity(&input_path, output_dir);
         id.multistream = true;
-        assert!(load_if_valid(&id).unwrap().is_none());
+        assert!(matches!(
+            load_if_valid(&id).unwrap(),
+            CheckpointLoad::OtherRun
+        ));
     }
 
     #[test]
@@ -329,10 +299,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let input_path = create_test_input(&dir);
         let output_dir = dir.path().to_str().unwrap();
-        save_sample(
-            &identity(&input_path, output_dir, 1000),
-            &ExtractionStats::new(),
-        );
+        save_sample(&identity(&input_path, output_dir), &ExtractionStats::new());
 
         let path = checkpoint_path(output_dir);
         assert!(path.exists());
@@ -349,7 +316,27 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_checkpoint_returns_none() {
+    fn a_length_prefix_past_the_file_end_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        let input_path = create_test_input(&dir);
+        let output_dir = dir.path().to_str().unwrap();
+        let id = identity(&input_path, output_dir);
+
+        let mut bytes = postcard::to_allocvec(&CHECKPOINT_VERSION).unwrap();
+        bytes.extend(postcard::to_allocvec(&1_000_000usize).unwrap());
+        File::create(checkpoint_path(output_dir))
+            .unwrap()
+            .write_all(&bytes)
+            .unwrap();
+
+        assert!(matches!(
+            load_if_valid(&id).unwrap(),
+            CheckpointLoad::Corrupt(_)
+        ));
+    }
+
+    #[test]
+    fn corrupt_checkpoint_is_reported() {
         let dir = TempDir::new().unwrap();
         let input_path = create_test_input(&dir);
         let output_dir = dir.path().to_str().unwrap();
@@ -358,7 +345,10 @@ mod tests {
         let mut file = File::create(&checkpoint_file).unwrap();
         file.write_all(b"not valid postcard").unwrap();
 
-        let id = identity(&input_path, output_dir, 1000);
-        assert!(load_if_valid(&id).unwrap().is_none());
+        let id = identity(&input_path, output_dir);
+        assert!(matches!(
+            load_if_valid(&id).unwrap(),
+            CheckpointLoad::Corrupt(_)
+        ));
     }
 }

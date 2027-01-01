@@ -1,13 +1,10 @@
-//! CLI entry point for the Dedalus pipeline.
-//!
-//! Uses `clap` subcommands to orchestrate extract, merge-csvs, analytics, load,
-//! pipeline, stats, and tui operations. Initializes `tracing` logging with
-//! configurable verbosity and uses `mimalloc` as the global allocator.
+//! CLI entry point: one `clap` subcommand per operation.
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use dedalus::analytics::{AnalyticsConfig, AnalyticsStats};
 use dedalus::extract::{ExtractJob, run_extract_job};
+use dedalus::infobox_tables::{InfoboxConfig, InfoboxStats};
 use dedalus::load::{LoadConfig, LoadStats};
 use dedalus::stats::ExtractionStats;
 use std::fs;
@@ -24,7 +21,9 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Parser)]
 #[command(name = "dedalus")]
-#[command(about = "Extract Wikipedia dumps into graph CSVs, JSON blobs, analytics and DuckDB")]
+#[command(
+    about = "Extract Wikipedia dumps into graph CSVs, article content, analytics, and DuckDB"
+)]
 struct Cli {
     /// Verbosity level (-v, -vv, -vvv)
     #[arg(short, long, action = clap::ArgAction::Count, global = true)]
@@ -36,20 +35,37 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Extract Wikipedia dumps into CSV/JSON format
+    /// Download one dated multistream dump and its index, verified by SHA-1
+    Download(DownloadArgs),
+    /// Extract a Wikipedia dump into CSV files and content.jsonl
     Extract(ExtractArgs),
     /// Compute graph analytics (PageRank, communities, degree) into analytics.csv
     Analytics(AnalyticsArgs),
-    /// Merge sharded CSV files into single files
-    MergeCsvs(MergeCsvsArgs),
-    /// Load merged CSVs and analytics.csv into a DuckDB database file
+    /// Flatten infoboxes from content.jsonl into infobox_fields.csv and infobox_field_targets.csv
+    Infoboxes(InfoboxesArgs),
+    /// Load the CSVs and analytics.csv into a DuckDB database file
     Load(LoadArgs),
-    /// Run the full pipeline: extract -> merge -> analytics -> load
+    /// Run the full pipeline: extract, analytics, load
     Pipeline(PipelineArgs),
     /// Show output directory statistics
     Stats(StatsArgs),
-    /// Launch interactive TUI for configuration and monitoring
+    /// Open the interactive TUI to configure and monitor runs
     Tui,
+}
+
+#[derive(Args)]
+struct DownloadArgs {
+    /// Directory to download the dump and index into
+    #[arg(short, long)]
+    output: String,
+
+    /// Dump date (YYYYMMDD); defaults to the release latest/ points at
+    #[arg(long)]
+    date: Option<dedalus::download::DumpDate>,
+
+    /// Mirror base URL, ending in `/`, to use instead of the built-in list
+    #[arg(long)]
+    mirror: Option<String>,
 }
 
 #[derive(Args)]
@@ -62,27 +78,19 @@ struct ExtractArgs {
     #[arg(short, long)]
     output: String,
 
-    /// Number of shards for blob storage
-    #[arg(long, default_value_t = dedalus::config::SHARD_COUNT, value_parser = at_least_one)]
-    shard_count: u32,
-
-    /// Number of CSV output shards for parallel extraction (1 = single file)
-    #[arg(long, default_value_t = dedalus::config::DEFAULT_CSV_SHARDS, value_parser = at_least_one)]
-    csv_shards: u32,
-
-    /// Limit number of pages read from the start of the dump (for testing)
+    /// Read only this many pages from the start of the dump (for testing)
     #[arg(long)]
     limit: Option<u64>,
 
-    /// Dry run - don't write output files
-    #[arg(long)]
+    /// Run without writing any output files
+    #[arg(long, conflicts_with = "resume")]
     dry_run: bool,
 
     /// Resume from last checkpoint if available
     #[arg(long)]
     resume: bool,
 
-    /// Force rebuild of index cache
+    /// Rebuild the index cache instead of loading it
     #[arg(long)]
     no_cache: bool,
 
@@ -101,7 +109,7 @@ struct ExtractArgs {
 
 #[derive(Args)]
 struct AnalyticsArgs {
-    /// Directory containing merged Dedalus CSV output files
+    /// Directory containing Dedalus CSV output files
     #[arg(short, long)]
     output: String,
 
@@ -109,14 +117,29 @@ struct AnalyticsArgs {
     #[arg(long, default_value_t = dedalus::config::PAGERANK_ITERATIONS)]
     pagerank_iterations: u32,
 
-    /// PageRank damping factor
-    #[arg(long, default_value_t = dedalus::config::PAGERANK_DAMPING)]
+    /// PageRank damping factor, between 0 and 1
+    #[arg(
+        long,
+        default_value_t = dedalus::config::PAGERANK_DAMPING,
+        value_parser = dedalus::analytics::parse_damping
+    )]
     damping: f64,
 }
 
 #[derive(Args)]
+struct InfoboxesArgs {
+    /// The dump index.cache was built from; the cache is checked against it
+    #[arg(short, long)]
+    input: String,
+
+    /// Output directory holding content.jsonl, nodes.csv and index.cache
+    #[arg(short, long)]
+    output: String,
+}
+
+#[derive(Args)]
 struct LoadArgs {
-    /// Directory containing merged Dedalus CSV output files
+    /// Directory containing Dedalus CSV output files
     #[arg(short, long)]
     output: String,
 
@@ -130,17 +153,6 @@ struct LoadArgs {
 }
 
 #[derive(Args)]
-struct MergeCsvsArgs {
-    /// Output directory containing sharded CSVs (e.g., nodes_000.csv, nodes_001.csv)
-    #[arg(short, long)]
-    output: String,
-
-    /// Archive sharded CSVs to output/shards/ after merging
-    #[arg(long)]
-    archive: bool,
-}
-
-#[derive(Args)]
 struct PipelineArgs {
     /// Path to the Wikipedia dump file (.xml.bz2)
     #[arg(short, long)]
@@ -150,15 +162,7 @@ struct PipelineArgs {
     #[arg(short, long)]
     output: String,
 
-    /// Number of shards for blob storage
-    #[arg(long, default_value_t = dedalus::config::SHARD_COUNT, value_parser = at_least_one)]
-    shard_count: u32,
-
-    /// Number of CSV output shards for parallel extraction (1 = single file)
-    #[arg(long, default_value_t = dedalus::config::DEFAULT_CSV_SHARDS, value_parser = at_least_one)]
-    csv_shards: u32,
-
-    /// Limit number of pages read from the start of the dump (for testing)
+    /// Read only this many pages from the start of the dump (for testing)
     #[arg(long)]
     limit: Option<u64>,
 
@@ -166,7 +170,7 @@ struct PipelineArgs {
     #[arg(long)]
     resume: bool,
 
-    /// Force rebuild of index cache
+    /// Rebuild the index cache instead of loading it
     #[arg(long)]
     no_cache: bool,
 
@@ -182,6 +186,10 @@ struct PipelineArgs {
     #[arg(long)]
     no_analytics: bool,
 
+    /// Skip flattening infoboxes
+    #[arg(long)]
+    no_infoboxes: bool,
+
     /// Skip loading into DuckDB
     #[arg(long)]
     no_load: bool,
@@ -189,10 +197,6 @@ struct PipelineArgs {
     /// DuckDB database file, replaced on every run (relative paths are inside the output directory)
     #[arg(long, default_value = dedalus::load::DEFAULT_DB_FILE)]
     db_path: String,
-
-    /// Don't archive sharded CSVs after merging
-    #[arg(long)]
-    no_archive: bool,
 
     /// Path to multistream index file (.txt.bz2) for parallel parsing
     #[arg(long)]
@@ -206,7 +210,6 @@ struct StatsArgs {
     output: String,
 }
 
-/// Clap value parser for counts that must be at least 1.
 fn at_least_one(s: &str) -> Result<u32, String> {
     match s.parse::<u32>() {
         Ok(n) if n >= 1 => Ok(n),
@@ -215,19 +218,58 @@ fn at_least_one(s: &str) -> Result<u32, String> {
     }
 }
 
+fn run_download(args: DownloadArgs) -> Result<()> {
+    let mirrors = match args.mirror {
+        Some(mirror) => vec![mirror],
+        None => dedalus::download::MIRRORS
+            .iter()
+            .map(|mirror| mirror.to_string())
+            .collect(),
+    };
+    let job = dedalus::download::DownloadJob {
+        output_dir: args.output.into(),
+        date: match args.date {
+            Some(date) => dedalus::download::DateChoice::On(date),
+            None => dedalus::download::DateChoice::Latest,
+        },
+        mirrors,
+    };
+    let downloaded = dedalus::download::run_download(&job)?;
+
+    println!();
+    println!("=== Download Summary ===");
+    println!("Dump date: {}", downloaded.date);
+    println!("Dump:      {}", downloaded.dump.display());
+    println!("Index:     {}", downloaded.index.display());
+    println!();
+    println!("Both match Wikimedia's SHA-1 list. Run:");
+    println!(
+        "  dedalus pipeline -i {} -o output/ -v",
+        downloaded.dump.display()
+    );
+    Ok(())
+}
+
 fn run_extract(args: ExtractArgs) -> Result<()> {
+    let mode = if args.dry_run {
+        dedalus::extract::JobMode::DryRun
+    } else if args.resume {
+        dedalus::extract::JobMode::Resume
+    } else {
+        dedalus::extract::JobMode::Fresh
+    };
     let job = ExtractJob {
         input: args.input,
         output: args.output,
-        shard_count: args.shard_count,
-        csv_shards: args.csv_shards,
         limit: args.limit,
-        dry_run: args.dry_run,
-        resume: args.resume,
+        mode,
         no_cache: args.no_cache,
         clean: args.clean,
         checkpoint_interval: args.checkpoint_interval,
-        multistream_index: args.multistream_index,
+        multistream_index: match args.multistream_index {
+            Some(path) => dedalus::extract::IndexChoice::At(path),
+            None => dedalus::extract::IndexChoice::Detect,
+        },
     };
     let stats = Arc::new(ExtractionStats::new());
     let cancel = Arc::new(AtomicBool::new(false));
@@ -284,6 +326,25 @@ fn print_analytics_stats(stats: &AnalyticsStats) {
     println!("Elapsed:          {:.2}s", stats.elapsed_secs);
 }
 
+fn run_infoboxes(args: InfoboxesArgs) -> Result<()> {
+    let config = InfoboxConfig {
+        input: args.input,
+        output_dir: args.output,
+    };
+    let stats = dedalus::infobox_tables::run_infoboxes(&config)?;
+
+    println!();
+    println!("=== Infobox Summary ===");
+    print_infobox_stats(&stats);
+    Ok(())
+}
+
+fn print_infobox_stats(stats: &InfoboxStats) {
+    println!("Field rows:   {}", stats.field_rows);
+    println!("Link targets: {}", stats.target_rows);
+    println!("Elapsed:      {:.1}s", stats.elapsed_secs);
+}
+
 fn run_load(args: LoadArgs) -> Result<()> {
     let config = LoadConfig {
         output_dir: args.output,
@@ -309,7 +370,6 @@ fn print_load_stats(stats: &LoadStats) {
 fn run_pipeline(args: PipelineArgs) -> Result<()> {
     let overall_start = Instant::now();
 
-    // Pre-flight: validate dump file
     let input_path = Path::new(&args.input);
     if !input_path.exists() {
         bail!(
@@ -326,16 +386,16 @@ fn run_pipeline(args: PipelineArgs) -> Result<()> {
     println!("    Size: {}", format_size(dump_size));
     println!();
 
-    // Extract and merge always run; analytics and load unless skipped.
-    let step_count = 2 + u32::from(!args.no_analytics) + u32::from(!args.no_load);
+    // Extract always runs; analytics, infoboxes and load unless skipped.
+    let step_count = 1
+        + u32::from(!args.no_analytics)
+        + u32::from(!args.no_infoboxes)
+        + u32::from(!args.no_load);
 
-    // Step 1: Extract
     let mut step = 1;
     println!("==> Step {step}/{step_count}: Extracting Wikipedia dump...");
     println!("    Input:       {}", args.input);
     println!("    Output:      {}", args.output);
-    println!("    CSV shards:  {}", args.csv_shards);
-    println!("    Blob shards: {}", args.shard_count);
     if let Some(limit) = args.limit {
         println!("    Limit:       {} pages", limit);
     }
@@ -344,8 +404,6 @@ fn run_pipeline(args: PipelineArgs) -> Result<()> {
     run_extract(ExtractArgs {
         input: args.input.clone(),
         output: args.output.clone(),
-        shard_count: args.shard_count,
-        csv_shards: args.csv_shards,
         limit: args.limit,
         dry_run: false,
         resume: args.resume,
@@ -356,27 +414,6 @@ fn run_pipeline(args: PipelineArgs) -> Result<()> {
     })
     .context("Extraction step failed")?;
 
-    // Step 2: Merge (conditional)
-    step += 1;
-    if args.csv_shards > 1 {
-        println!();
-        println!(
-            "==> Step {step}/{step_count}: Merging {} CSV shards...",
-            args.csv_shards
-        );
-        dedalus::merge::merge_csv_shards(&args.output, args.csv_shards)
-            .context("Merge step failed")?;
-
-        if !args.no_archive {
-            println!("==> Archiving sharded CSV files...");
-            dedalus::merge::archive_shards(&args.output).context("Shard archiving failed")?;
-        }
-    } else {
-        println!();
-        println!("==> Step {step}/{step_count}: Skipping merge (csv-shards=1)");
-    }
-
-    // Step 3: Analytics
     if args.no_analytics {
         println!();
         println!("==> Skipping analytics (--no-analytics)");
@@ -395,8 +432,26 @@ fn run_pipeline(args: PipelineArgs) -> Result<()> {
         );
     }
 
-    // Step 4: Load into DuckDB. The database mirrors the CSVs this run just
-    // wrote, so it is always replaced.
+    if args.no_infoboxes {
+        println!();
+        println!("==> Skipping infoboxes (--no-infoboxes)");
+    } else {
+        step += 1;
+        println!();
+        println!("==> Step {step}/{step_count}: Flattening infoboxes...");
+        let config = InfoboxConfig {
+            input: args.input.clone(),
+            output_dir: args.output.clone(),
+        };
+        let stats =
+            dedalus::infobox_tables::run_infoboxes(&config).context("Infobox step failed")?;
+        println!(
+            "    {} fields, {} link targets, {:.1}s",
+            stats.field_rows, stats.target_rows, stats.elapsed_secs
+        );
+    }
+
+    // The database mirrors the CSVs this run just wrote, so it is always replaced.
     let load_config = LoadConfig {
         output_dir: args.output.clone(),
         db_path: args.db_path.clone(),
@@ -443,7 +498,6 @@ fn run_stats(args: StatsArgs) -> Result<()> {
     println!("Directory: {}", args.output);
     println!();
 
-    // CSV files
     println!("CSV Files:");
     let mut csv_files: Vec<_> = fs::read_dir(output_dir)?
         .filter_map(|e| e.ok())
@@ -468,34 +522,18 @@ fn run_stats(args: StatsArgs) -> Result<()> {
     }
     println!();
 
-    // Blob directories
-    println!("Blob Directories:");
-    let blobs_dir = output_dir.join("blobs");
-    if blobs_dir.exists() {
-        let mut blob_count = 0u64;
-        let mut blob_size = 0u64;
-        if let Ok(shard_dirs) = fs::read_dir(&blobs_dir) {
-            for shard_dir in shard_dirs.filter_map(|e| e.ok()) {
-                if shard_dir.file_type().map(|t| t.is_dir()).unwrap_or(false)
-                    && let Ok(files) = fs::read_dir(shard_dir.path())
-                {
-                    for file in files.filter_map(|e| e.ok()) {
-                        if file.file_name().to_string_lossy().ends_with(".json") {
-                            blob_count += 1;
-                            blob_size += file.metadata().map(|m| m.len()).unwrap_or(0);
-                        }
-                    }
-                }
-            }
-        }
-        println!("  Total blobs: {}", blob_count);
-        println!("  Disk usage:  {}", format_size(blob_size));
-    } else {
-        println!("  None found");
+    println!("Content:");
+    let content = output_dir.join(dedalus::models::CONTENT_FILE);
+    match fs::metadata(&content) {
+        Ok(meta) => println!(
+            "  {} ({})",
+            dedalus::models::CONTENT_FILE,
+            format_size(meta.len())
+        ),
+        Err(_) => println!("  None found"),
     }
     println!();
 
-    // DuckDB database
     let db_file = output_dir.join(dedalus::load::DEFAULT_DB_FILE);
     if let Ok(meta) = fs::metadata(&db_file) {
         println!("DuckDB:");
@@ -504,20 +542,6 @@ fn run_stats(args: StatsArgs) -> Result<()> {
         println!();
     }
 
-    // Archived shards
-    let shards_dir = output_dir.join("shards");
-    if shards_dir.exists() {
-        let shard_count = fs::read_dir(&shards_dir)
-            .map(|entries| entries.filter_map(|e| e.ok()).count())
-            .unwrap_or(0);
-        if shard_count > 0 {
-            println!("Archived Shards:");
-            println!("  {} files in {}/shards/", shard_count, args.output);
-            println!();
-        }
-    }
-
-    // Total size
     let total_size = dir_size(output_dir);
     println!("Total size: {}", format_size(total_size));
     println!();
@@ -525,8 +549,7 @@ fn run_stats(args: StatsArgs) -> Result<()> {
     Ok(())
 }
 
-/// Total size of the files under `path`. Entries that cannot be read count
-/// as zero, and symlinks are not followed, so a link cycle cannot recurse.
+/// Unreadable entries count as zero; symlinks are not followed, so a cycle cannot recurse.
 fn dir_size(path: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(path) else {
         return 0;
@@ -556,7 +579,7 @@ fn format_size(bytes: u64) -> String {
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    // TUI sets up its own tracing subscriber, so handle it before the default one
+    // The TUI installs its own tracing subscriber, so it runs before the default is set.
     if matches!(cli.command, Commands::Tui) {
         return match dedalus::tui::run_tui() {
             Ok(()) => ExitCode::SUCCESS,
@@ -582,20 +605,11 @@ fn main() -> ExitCode {
     tracing::subscriber::set_global_default(subscriber).expect("Failed to set tracing subscriber");
 
     let result = match cli.command {
+        Commands::Download(args) => run_download(args),
         Commands::Extract(args) => run_extract(args),
         Commands::Analytics(args) => run_analytics(args),
+        Commands::Infoboxes(args) => run_infoboxes(args),
         Commands::Load(args) => run_load(args),
-        Commands::MergeCsvs(args) => {
-            let output = args.output.clone();
-            let archive = args.archive;
-            dedalus::merge::merge_detected_shards(&output).and_then(|_shard_count| {
-                if archive {
-                    dedalus::merge::archive_shards(&output)
-                } else {
-                    Ok(())
-                }
-            })
-        }
         Commands::Pipeline(args) => run_pipeline(args),
         Commands::Stats(args) => run_stats(args),
         Commands::Tui => unreachable!(),

@@ -1,7 +1,4 @@
-//! TUI rendering functions for all three screens (config, progress, done).
-//!
-//! Uses `ratatui` widgets to draw tabbed configuration forms, real-time stats panels
-//! with optional progress bars, scrollable log output, and completion summaries.
+//! Rendering for the config, progress and done screens.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -11,12 +8,11 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Tabs};
 
 use super::app::*;
 
-/// Top-level draw dispatcher -- delegates to the handler for the current screen.
 pub fn draw(f: &mut Frame, app: &App) {
-    match app.screen {
+    match &app.screen {
         Screen::Config => draw_config(f, app),
-        Screen::Progress => draw_progress(f, app),
-        Screen::Done => draw_done(f, app),
+        Screen::Progress { started } => draw_progress(f, app, *started),
+        Screen::Done(outcome) => draw_done(f, app, outcome),
     }
 }
 
@@ -30,7 +26,6 @@ fn draw_config(f: &mut Frame, app: &App) {
         ])
         .split(f.area());
 
-    // Operation tabs
     let titles: Vec<Line> = Operation::all()
         .iter()
         .map(|op| Line::from(op.label()))
@@ -54,22 +49,18 @@ fn draw_config(f: &mut Frame, app: &App) {
         );
     f.render_widget(tabs, chunks[0]);
 
-    // Form fields
     match app.operation {
         Operation::Extract => draw_extract_form(f, app, chunks[1]),
         Operation::Load => draw_load_form(f, app, chunks[1]),
         Operation::Analytics => draw_analytics_form(f, app, chunks[1]),
-        Operation::MergeCsvs => draw_merge_form(f, app, chunks[1]),
+        Operation::Infoboxes => draw_infobox_form(f, app, chunks[1]),
     }
 
-    // Status bar
-    let status_text = if let Some(ref err) = app.error_message {
-        Span::styled(format!("  Error: {}", err), Style::default().fg(Color::Red))
-    } else {
-        Span::styled(
-            format!("  Status: {}", app.status_message),
-            Style::default().fg(Color::Green),
-        )
+    let status_text = match &app.notice {
+        Notice::Invalid(err) => {
+            Span::styled(format!("  Error: {}", err), Style::default().fg(Color::Red))
+        }
+        Notice::Ready => Span::styled("  Status: Ready", Style::default().fg(Color::Green)),
     };
     let help = Span::styled(
         "  Tab: switch op | Up/Down: fields | Enter/Space: toggle/run | Esc: quit  ",
@@ -117,12 +108,6 @@ fn draw_extract_form(f: &mut Frame, app: &App, area: Rect) {
                 }
                 ExtractField::Output => {
                     field_line("Output dir:", &cfg.output, selected, false, false)
-                }
-                ExtractField::CsvShards => {
-                    field_line("CSV shards:", &cfg.csv_shards, selected, false, false)
-                }
-                ExtractField::BlobShards => {
-                    field_line("Blob shards:", &cfg.blob_shards, selected, false, false)
                 }
                 ExtractField::Limit => {
                     let display = if cfg.limit.is_empty() {
@@ -195,29 +180,29 @@ fn draw_analytics_form(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(list, area);
 }
 
-fn draw_merge_form(f: &mut Frame, app: &App, area: Rect) {
-    let cfg = &app.merge_config;
-    let items: Vec<ListItem> = MERGE_FIELDS
+fn draw_infobox_form(f: &mut Frame, app: &App, area: Rect) {
+    let cfg = &app.infobox_config;
+    let items: Vec<ListItem> = INFOBOX_FIELDS
         .iter()
         .enumerate()
         .map(|(i, field)| {
             let selected = i == app.field_index;
             match field {
-                MergeField::Output => {
+                InfoboxField::Input => {
+                    field_line("Input dump:", &cfg.input, selected, false, false)
+                }
+                InfoboxField::Output => {
                     field_line("Output dir:", &cfg.output, selected, false, false)
                 }
             }
         })
         .collect();
-    let list = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" MergeCsvs Settings "),
-    );
+    let title = format!(" Infobox Settings ({} fields) ", items.len());
+    let list = List::new(items).block(Block::default().borders(Borders::ALL).title(title));
     f.render_widget(list, area);
 }
 
-fn draw_progress(f: &mut Frame, app: &App) {
+fn draw_progress(f: &mut Frame, app: &App, started: std::time::Instant) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -228,25 +213,16 @@ fn draw_progress(f: &mut Frame, app: &App) {
         ])
         .split(f.area());
 
-    // Header with phase and elapsed
-    let elapsed = app
-        .start_time
-        .map(|t| {
-            let secs = t.elapsed().as_secs();
-            format!(
-                "{:02}:{:02}:{:02}",
-                secs / 3600,
-                (secs % 3600) / 60,
-                secs % 60
-            )
-        })
-        .unwrap_or_else(|| "00:00:00".to_string());
+    let secs = started.elapsed().as_secs();
+    let elapsed = format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    );
 
     let articles = app.stats.articles();
-    let elapsed_secs = app
-        .start_time
-        .map(|t| t.elapsed().as_secs_f64())
-        .unwrap_or(1.0);
+    let elapsed_secs = started.elapsed().as_secs_f64();
     let throughput = if elapsed_secs > 0.0 {
         articles as f64 / elapsed_secs
     } else {
@@ -273,13 +249,9 @@ fn draw_progress(f: &mut Frame, app: &App) {
     );
     f.render_widget(header, chunks[0]);
 
-    // Stats table
     draw_stats_panel(f, app, chunks[1]);
-
-    // Log panel
     draw_log_panel(f, app, chunks[2]);
 
-    // Controls
     let controls_text = if app.operation == Operation::Extract {
         "  [c: Cancel after the current chunk]"
     } else {
@@ -349,7 +321,6 @@ fn draw_stats_panel(f: &mut Frame, app: &App, area: Rect) {
         ]),
     ];
 
-    // Progress bar if limit is set
     let mut all_lines = lines;
     if !app.extract_config.limit.is_empty()
         && let Ok(limit) = app.extract_config.limit.parse::<u64>()
@@ -408,7 +379,7 @@ fn draw_log_panel(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(list, area);
 }
 
-fn draw_done(f: &mut Frame, app: &App) {
+fn draw_done(f: &mut Frame, app: &App, outcome: &Outcome) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -418,33 +389,29 @@ fn draw_done(f: &mut Frame, app: &App) {
         ])
         .split(f.area());
 
-    let has_error = app
-        .worker_error
-        .lock()
-        .map(|e| e.is_some())
-        .unwrap_or(false);
-    let title_style = if has_error {
-        Style::default().fg(Color::Red)
-    } else {
-        Style::default().fg(Color::Green)
+    let (border_title, heading, color) = match outcome {
+        Outcome::Completed => (" Done ", "Complete", Color::Green),
+        Outcome::Canceled => (" Canceled ", "Canceled", Color::Yellow),
+        Outcome::Failed(_) => (" Error ", "Failed", Color::Red),
     };
-    let title_text = if has_error { " Error " } else { " Done " };
     let title = Paragraph::new(Line::from(Span::styled(
-        format!("  {} Complete", app.operation.label()),
-        title_style,
+        format!("  {} {}", app.operation.label(), heading),
+        Style::default().fg(color),
     )))
-    .block(Block::default().borders(Borders::ALL).title(title_text));
+    .block(Block::default().borders(Borders::ALL).title(border_title));
     f.render_widget(title, chunks[0]);
 
-    // Summary
     let mut lines = Vec::new();
-    if let Ok(err) = app.worker_error.lock()
-        && let Some(ref e) = *err
-    {
+    if let Outcome::Failed(e) = outcome {
         lines.push(Line::from(Span::styled(
             format!("  Error: {}", e),
             Style::default().fg(Color::Red),
         )));
+        lines.push(Line::from(""));
+    }
+
+    if !app.done_message.is_empty() {
+        lines.push(Line::from(format!("  {}", app.done_message)));
         lines.push(Line::from(""));
     }
 
@@ -487,8 +454,6 @@ fn draw_done(f: &mut Frame, app: &App) {
                 format_num(s.external_links())
             )),
         ]);
-    } else {
-        lines.push(Line::from(format!("  {}", app.done_message)));
     }
 
     let summary =

@@ -1,14 +1,9 @@
 //! Core data types for the extraction pipeline.
-//!
-//! Defines `WikiPage` (parsed from XML), `PageType` (Article/Redirect/Special),
-//! `EdgeType` (LinksTo/SeeAlso), and `ArticleBlob` (enriched JSON output with
-//! conditional serialization for compact storage).
 
 use crate::infobox::Infobox;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// The type of a Wikipedia page parsed from a dump.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageType {
     Article,
@@ -26,22 +21,16 @@ impl fmt::Display for PageType {
     }
 }
 
-/// A single page extracted from a Wikipedia XML dump.
 #[derive(Debug, Clone)]
 pub struct WikiPage {
     pub id: u32,
     pub title: String,
     pub page_type: PageType,
-    /// `None` during the indexing pass (skip_text mode), and for redirects and
-    /// pages outside namespace 0, whose text is never used.
+    /// `None` in the indexing pass, and for redirects and pages outside namespace 0.
     pub text: Option<String>,
-    /// Namespace number from `<ns>` tag.
-    pub ns: Option<i32>,
-    /// Revision timestamp from `<timestamp>` tag.
     pub timestamp: Option<String>,
 }
 
-/// Type of edge between two Wikipedia articles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum EdgeType {
     LinksTo,
@@ -69,7 +58,10 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-/// Enriched article content written as a JSON blob per article.
+/// One `ArticleBlob` as JSON per line, in dump order.
+pub const CONTENT_FILE: &str = "content.jsonl";
+
+/// One article's JSON blob; empty fields are left out.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ArticleBlob {
     pub id: u32,
@@ -107,7 +99,7 @@ mod tests {
         assert!(json.contains("\"id\":42"));
         assert!(json.contains("\"title\":\"Test Article\""));
         assert!(json.contains("\"abstract_text\":\"Hello world\""));
-        // Empty vecs and false bools should be omitted
+        // Empty vecs, a `None` timestamp and a false flag are omitted.
         assert!(!json.contains("categories"));
         assert!(!json.contains("infoboxes"));
         assert!(!json.contains("sections"));
@@ -172,7 +164,7 @@ mod tests {
 
     #[test]
     fn article_blob_backward_compatible_deserialization() {
-        // Minimal JSON without optional fields should deserialize with defaults
+        // JSON without the optional fields deserializes with their defaults.
         let json = r#"{"id":1,"title":"Test","abstract_text":"Content"}"#;
         let blob: ArticleBlob = serde_json::from_str(json).unwrap();
         assert_eq!(blob.id, 1);
@@ -190,7 +182,6 @@ mod tests {
             title: "Test".to_string(),
             page_type: PageType::Article,
             text: Some("Content".to_string()),
-            ns: None,
             timestamp: None,
         };
         assert!(matches!(page.page_type, PageType::Article));
@@ -203,7 +194,6 @@ mod tests {
             title: "Old Name".to_string(),
             page_type: PageType::Redirect("New Name".to_string()),
             text: None,
-            ns: None,
             timestamp: None,
         };
         match &page.page_type {
@@ -219,7 +209,6 @@ mod tests {
             title: "File:Example.jpg".to_string(),
             page_type: PageType::Special,
             text: None,
-            ns: None,
             timestamp: None,
         };
         assert!(matches!(page.page_type, PageType::Special));
@@ -232,7 +221,6 @@ mod tests {
             title: "A".to_string(),
             page_type: PageType::Article,
             text: Some("content".to_string()),
-            ns: None,
             timestamp: None,
         };
         let without_text = WikiPage {
@@ -240,7 +228,6 @@ mod tests {
             title: "B".to_string(),
             page_type: PageType::Article,
             text: None,
-            ns: None,
             timestamp: None,
         };
         assert!(with_text.text.is_some());

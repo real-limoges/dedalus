@@ -1,12 +1,8 @@
-//! Thread-safe atomic counters for extraction metrics.
-//!
-//! `ExtractionStats` uses `AtomicU64` for lock-free updates at high frequency
-//! (per-article). Supports checkpoint serialization for resumable processing.
+//! Lock-free extraction counters, saved in each checkpoint and restored on resume.
 
 use crate::checkpoint::CheckpointStats;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Thread-safe atomic counters for extraction metrics.
 #[derive(Default)]
 pub struct ExtractionStats {
     pub articles_processed: AtomicU64,
@@ -34,8 +30,8 @@ impl ExtractionStats {
         self.edges_extracted.fetch_add(count, Ordering::Relaxed);
     }
 
-    pub fn inc_blobs(&self) {
-        self.blobs_written.fetch_add(1, Ordering::Relaxed);
+    pub fn add_blobs(&self, count: u64) {
+        self.blobs_written.fetch_add(count, Ordering::Relaxed);
     }
 
     pub fn add_invalid_links(&self, count: u64) {
@@ -132,8 +128,6 @@ impl ExtractionStats {
         }
     }
 
-    /// Sets every counter to the value saved in a checkpoint, so a resumed run
-    /// continues counting from where the interrupted one stopped.
     pub fn restore_from(&self, cp: &CheckpointStats) {
         let restored = Self::from_checkpoint(cp);
         let pairs = [
@@ -153,7 +147,6 @@ impl ExtractionStats {
         }
     }
 
-    /// An independent copy of the current counter values.
     #[must_use]
     pub fn snapshot(&self) -> Self {
         Self::from_checkpoint(&self.to_checkpoint())
@@ -213,7 +206,7 @@ mod tests {
         stats.inc_articles();
         stats.inc_articles();
         stats.add_edges(25);
-        stats.inc_blobs();
+        stats.add_blobs(1);
         stats.add_invalid_links(5);
         stats.add_categories(1);
         stats.add_category_edges(10);
@@ -240,7 +233,7 @@ mod tests {
         let original = ExtractionStats::new();
         original.inc_articles();
         original.add_edges(10);
-        original.inc_blobs();
+        original.add_blobs(1);
         original.add_invalid_links(2);
         original.add_categories(1);
         original.add_category_edges(5);
@@ -297,10 +290,10 @@ mod tests {
     }
 
     #[test]
-    fn inc_blobs() {
+    fn add_blobs() {
         let stats = ExtractionStats::new();
-        stats.inc_blobs();
-        assert_eq!(stats.blobs(), 1);
+        stats.add_blobs(3);
+        assert_eq!(stats.blobs(), 3);
     }
 
     #[test]
@@ -316,7 +309,7 @@ mod tests {
         let stats = ExtractionStats::new();
         stats.inc_articles();
         stats.add_edges(10);
-        stats.inc_blobs();
+        stats.add_blobs(1);
         stats.add_invalid_links(2);
         stats.inc_articles();
         stats.add_edges(5);

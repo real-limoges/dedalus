@@ -1,19 +1,14 @@
-//! Brace-matching `{{Infobox ...}}` parser for structured key-value extraction.
-//!
-//! Correctly handles nested `{{...}}` templates using depth tracking with
-//! SIMD-accelerated `memchr` to skip over plain text between brace pairs.
+//! Brace-matching parser that pulls key-value fields out of `{{Infobox ...}}` templates.
 
 use memchr::{memchr, memchr2};
 use serde::{Deserialize, Serialize};
 
-/// A parsed `{{Infobox ...}}` template with its type name and key-value fields.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Infobox {
     pub infobox_type: String,
     pub fields: Vec<(String, String)>,
 }
 
-/// Extracts all `{{Infobox ...}}` templates from article wikitext.
 pub fn extract_infoboxes(text: &str) -> Vec<Infobox> {
     let mut results = Vec::new();
     let bytes = text.as_bytes();
@@ -35,8 +30,29 @@ pub fn extract_infoboxes(text: &str) -> Vec<Infobox> {
     results
 }
 
-/// Byte offset of the first `{{Infobox` (case-insensitive, whitespace allowed
-/// after the braces). Uses SIMD-accelerated memchr to jump between `{` candidates.
+/// `Infobox_Programming  language` becomes `programming language`.
+/// A bare `{{Infobox ...}}` with no type word becomes the empty string.
+#[must_use]
+pub fn normalize_infobox_type(raw: &str) -> String {
+    let lowered = raw.replace('_', " ").to_lowercase();
+    let mut words = lowered.split_whitespace().peekable();
+    if words.peek() == Some(&"infobox") {
+        words.next();
+    }
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// `Influenced by`, `influenced_by` and `influenced-by` all become `influenced_by`.
+#[must_use]
+pub fn normalize_key(raw: &str) -> String {
+    raw.to_lowercase()
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '_')
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+/// Case-insensitive, with whitespace allowed after the braces.
 fn find_infobox_start(bytes: &[u8]) -> Option<usize> {
     let mut offset = 0;
     while let Some(pos) = memchr(b'{', &bytes[offset..]) {
@@ -49,8 +65,7 @@ fn find_infobox_start(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-/// True if `bytes` starts with `{{`, optional whitespace, then the word
-/// `infobox` ending at a space, underscore, newline, `|` or `}`.
+/// The word must end there, so `{{Infoboxes}}` does not match.
 fn is_infobox_open(bytes: &[u8]) -> bool {
     let word = b"infobox";
     let Some(after_braces) = bytes.strip_prefix(b"{{") else {
@@ -66,8 +81,6 @@ fn is_infobox_open(bytes: &[u8]) -> bool {
     }
 }
 
-/// Finds the matching `}}` for a `{{` starting at `start`.
-/// Uses SIMD-accelerated memchr2 to skip over plain text between braces.
 fn find_matching_close(bytes: &[u8], start: usize) -> Option<usize> {
     let mut depth: i32 = 0;
     let mut i = start;
@@ -82,7 +95,6 @@ fn find_matching_close(bytes: &[u8], start: usize) -> Option<usize> {
             }
             i += 2;
         } else {
-            // SIMD jump to next brace character
             match memchr2(b'{', b'}', &bytes[i..]) {
                 Some(offset) if offset > 0 => i += offset,
                 _ => i += 1,
@@ -122,8 +134,7 @@ fn parse_infobox_inner(inner: &str) -> Option<Infobox> {
     })
 }
 
-/// Splits `key = value` at the first `=`, unless that `=` sits inside a nested
-/// template or link, in which case the segment is positional and has no key.
+/// An `=` inside a nested template or link makes the segment positional, with no key.
 fn split_field(segment: &str) -> Option<(&str, &str)> {
     let eq_pos = segment.find('=')?;
     let key = &segment[..eq_pos];
@@ -133,8 +144,7 @@ fn split_field(segment: &str) -> Option<(&str, &str)> {
     Some((key.trim(), segment[eq_pos + 1..].trim()))
 }
 
-/// Splits on `|` outside any nested `{{ }}` template or `[[ ]]` link, so a
-/// piped link such as `[[London|London, England]]` stays in one segment.
+/// Splits on `|` at depth zero, so `[[London|London, England]]` stays in one segment.
 fn split_at_depth_zero(content: &str) -> Vec<&str> {
     let mut segments = Vec::new();
     let bytes = content.as_bytes();
@@ -177,6 +187,32 @@ fn split_at_depth_zero(content: &str) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn infobox_types_normalize() {
+        assert_eq!(
+            normalize_infobox_type("Infobox programming language"),
+            "programming language"
+        );
+        assert_eq!(normalize_infobox_type(" infobox_Person "), "person");
+        assert_eq!(
+            normalize_infobox_type("Infobox  musical   artist"),
+            "musical artist"
+        );
+        assert_eq!(normalize_infobox_type("Infobox"), "");
+    }
+
+    #[test]
+    fn keys_normalize() {
+        for raw in [
+            "influenced by",
+            "Influenced_by",
+            " influenced-by ",
+            "influenced  by",
+        ] {
+            assert_eq!(normalize_key(raw), "influenced_by", "{raw:?}");
+        }
+    }
 
     #[test]
     fn extract_simple_infobox() {

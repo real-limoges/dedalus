@@ -1,56 +1,22 @@
-//! Comprehensive integration tests for the Dedalus Wikipedia extraction pipeline.
-//!
-//! This module tests the complete data flow from BZ2-compressed XML input through
-//! CSV extraction and JSON blobs to merge, analytics and the DuckDB load. Tests are
-//! organized into logical sections:
-//!
-//! - **Parser Tests** -- XML parsing, BZ2 decompression, page type classification
-//! - **Index Tests** -- Title-to-ID mapping, redirect chain resolution
-//! - **Extraction Tests** -- CSV generation, exact edges, JSON blob output, abstracts
-//! - **Feature Tests** -- Categories, images, external links, infoboxes, see-also sections
-//! - **Sharding Tests** -- CSV shard distribution for parallel extraction
-//! - **Resume and Limit Tests** -- Crash recovery and exact page limits across chunks
-//! - **End to End** -- Extract, merge, analytics and load into DuckDB
-//!
-//! # Test Strategy
-//!
-//! All tests use a shared `sample_xml()` fixture representing a minimal Wikipedia dump
-//! with articles, redirects, and special pages. This approach ensures consistency and
-//! makes it easy to trace expected behavior across tests.
-//!
-//! ## Key Patterns
-//!
-//! - **Fixture creation**: Use `create_bz2_xml(sample_xml())` to get a temp BZ2 file
-//! - **Index building**: Always build index before extraction to resolve redirects
-//! - **Output validation**: Check both file existence and content correctness
-//! - **Statistics**: Verify counters match extracted data (articles, edges, categories)
-//! - **Isolation**: Each test uses its own TempDir to avoid cross-test pollution
-//!
-//! # Sample Data
-//!
-//! The test fixture includes:
-//! - 2 articles: "Rust (programming language)", "Python (programming language)"
-//! - 1 redirect: "Rust" → "Rust (programming language)"
-//! - 2 special pages: File:Rust logo.svg, Category:Programming languages
-//! - Article features: wikilinks, categories, infoboxes, see-also sections, images, external links
+//! The whole pipeline, from bz2 XML through extraction, analytics and the DuckDB load.
+//! Most tests share `sample_xml()`, so every expected value traces to one input:
+//! 2 articles, 1 redirect ("Rust") and 2 special pages (a File and a Category).
 
 use bzip2::Compression;
 use bzip2::write::BzEncoder;
 use dedalus::analytics::{self, AnalyticsConfig};
-use dedalus::checkpoint::{self, CheckpointManager, ResumePoint, RunIdentity};
-use dedalus::extract::{ExtractionConfig, run_extraction};
+use dedalus::cache;
+use dedalus::checkpoint::{self, CheckpointLoad, CheckpointManager, ResumePoint, RunIdentity};
+use dedalus::csv_util::CsvType;
+use dedalus::extract::{ExtractMode, ExtractionConfig, Reading, run_extraction};
 use dedalus::index::WikiIndex;
+use dedalus::infobox_tables::{self, INFOBOX_FIELDS_FILE, INFOBOX_TARGETS_FILE, InfoboxConfig};
 use dedalus::load::{self, LoadConfig};
-use dedalus::merge;
 use dedalus::models::{ArticleBlob, PageType};
 use dedalus::parser::WikiReader;
 use std::io::Write;
 use tempfile::{NamedTempFile, TempDir};
 
-/// Helper: create a BZ2-compressed XML file from a string and return the temp file handle.
-///
-/// This simulates real Wikipedia dump format by compressing XML with BZ2.
-/// The returned NamedTempFile keeps the file alive until it goes out of scope.
 fn create_bz2_xml(xml: &str) -> NamedTempFile {
     let mut encoder = BzEncoder::new(Vec::new(), Compression::fast());
     encoder.write_all(xml.as_bytes()).unwrap();
@@ -62,8 +28,6 @@ fn create_bz2_xml(xml: &str) -> NamedTempFile {
     tmp
 }
 
-/// Sample Wikipedia XML with articles, redirects, special pages, categories,
-/// infoboxes, see-also sections, images, and external links.
 fn sample_xml() -> &'static str {
     r#"<mediawiki>
         <page>
@@ -144,28 +108,73 @@ Some refs.
     </mediawiki>"#
 }
 
-/// Helper to build an ExtractionConfig with common defaults.
+/// Rust has two infoboxes; its links hit a plain title, a piped one, an anchor,
+/// a redirect, a file, and two pages that are not in the dump.
+fn infobox_xml() -> String {
+    let page = |id: u32, title: &str, text: &str| {
+        format!(
+            "<page><title>{title}</title><ns>0</ns><id>{id}</id><revision><id>{id}00</id>\
+             <timestamp>2024-01-0{id}T00:00:00Z</timestamp><text>{text}</text></revision></page>"
+        )
+    };
+    let rust = "{{Infobox programming language\n\
+                | name = Rust\n\
+                | influenced_by = {{plainlist|\n\
+                * [[C++]]\n\
+                * [[Haskell (programming language)|Haskell]]\n\
+                * [[OCaml#History|OCaml]]\n\
+                * [[ML language]]\n\
+                * [[File:Ferris.svg|20px]]\n\
+                }}\n\
+                | Designed by = [[Graydon Hoare|Graydon {{nowrap|Hoare}}]]\n\
+                }}\n\
+                {{Infobox software\n\
+                | developer = [[Mozilla]]\n\
+                }}\n\
+                Rust is a language.";
+    let redirect = "<page><title>ML language</title><ns>0</ns><id>6</id>\
+                    <redirect title=\"ML (programming language)\" />\
+                    <revision><id>600</id><timestamp>2024-01-06T00:00:00Z</timestamp>\
+                    <text>#REDIRECT [[ML (programming language)]]</text></revision></page>";
+    format!(
+        "<mediawiki>{}{}{}{}{}{redirect}</mediawiki>",
+        page(1, "Rust (programming language)", rust),
+        page(2, "C++", "C++ is a language."),
+        page(
+            3,
+            "Haskell (programming language)",
+            "Haskell is a language."
+        ),
+        page(4, "OCaml", "OCaml is a language."),
+        page(5, "ML (programming language)", "ML is a language."),
+    )
+}
+
 fn make_config<'a>(
     input_path: &'a str,
     output_dir: &'a str,
     index: &'a WikiIndex,
-    csv_shards: u32,
     limit: Option<u64>,
     dry_run: bool,
 ) -> ExtractionConfig<'a> {
+    let mode = if dry_run {
+        ExtractMode::DryRun
+    } else {
+        ExtractMode::Fresh {
+            checkpoint_mgr: CheckpointManager::new(
+                RunIdentity::of(input_path, output_dir, false).unwrap(),
+            ),
+        }
+    };
     ExtractionConfig {
         input_path,
         output_dir,
         index,
-        shard_count: 1000,
-        csv_shards,
         limit,
-        dry_run,
         // Two pages per chunk, so the fixture spans several chunks.
         chunk_pages: 2,
-        resume_from: None,
-        checkpoint_mgr: None,
-        multistream_ranges: None,
+        mode,
+        reading: Reading::Sequential,
     }
 }
 
@@ -211,17 +220,6 @@ fn parser_reads_text_when_not_skipped() {
 }
 
 #[test]
-fn parser_reads_namespace() {
-    let tmp = create_bz2_xml(sample_xml());
-    let reader = WikiReader::new(tmp.path().to_str().unwrap(), true).unwrap();
-    let pages: Vec<_> = reader.collect();
-
-    assert_eq!(pages[0].ns, Some(0)); // Article
-    assert_eq!(pages[3].ns, Some(6)); // File
-    assert_eq!(pages[4].ns, Some(14)); // Category
-}
-
-#[test]
 fn parser_reads_timestamp() {
     let tmp = create_bz2_xml(sample_xml());
     let reader = WikiReader::new(tmp.path().to_str().unwrap(), true).unwrap();
@@ -240,7 +238,6 @@ fn index_builds_from_dump() {
     let tmp = create_bz2_xml(sample_xml());
     let index = WikiIndex::build(tmp.path().to_str().unwrap()).unwrap();
 
-    // Direct article lookup
     assert_eq!(index.resolve_id("Rust (programming language)"), Some(1));
     assert_eq!(index.resolve_id("Python (programming language)"), Some(2));
 }
@@ -250,7 +247,6 @@ fn index_resolves_redirects() {
     let tmp = create_bz2_xml(sample_xml());
     let index = WikiIndex::build(tmp.path().to_str().unwrap()).unwrap();
 
-    // "Rust" redirects to "Rust (programming language)" which has id 1
     assert_eq!(index.resolve_id("Rust"), Some(1));
 }
 
@@ -259,7 +255,6 @@ fn index_returns_none_for_special_pages() {
     let tmp = create_bz2_xml(sample_xml());
     let index = WikiIndex::build(tmp.path().to_str().unwrap()).unwrap();
 
-    // Special pages (File:, Category:) are not indexed as articles
     assert_eq!(index.resolve_id("File:Rust logo.svg"), None);
     assert_eq!(index.resolve_id("Category:Programming languages"), None);
 }
@@ -286,16 +281,14 @@ fn extraction_produces_csv_files() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
     let stats = run_extraction(&config).unwrap();
 
-    // Should have processed the 2 articles (not redirects/special)
+    // The redirect and the special pages are not articles.
     assert_eq!(stats.articles(), 2);
 
-    // nodes.csv should exist with header + article rows
     let nodes_path = output_dir.path().join("nodes.csv");
     assert!(nodes_path.exists());
     let nodes_content = std::fs::read_to_string(&nodes_path).unwrap();
@@ -305,7 +298,6 @@ fn extraction_produces_csv_files() {
     assert!(lines[0].contains("title"));
     assert!(lines[0].contains(":LABEL"));
 
-    // edges.csv should exist
     let edges_path = output_dir.path().join("edges.csv");
     assert!(edges_path.exists());
     let edges_content = std::fs::read_to_string(&edges_path).unwrap();
@@ -325,7 +317,6 @@ fn extraction_creates_edges() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
@@ -357,7 +348,6 @@ fn extraction_writes_json_blobs() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
@@ -365,20 +355,16 @@ fn extraction_writes_json_blobs() {
 
     assert!(stats.blobs() >= 1);
 
-    // Check that a blob file exists and is valid JSON (page id 1 is in shard 001)
-    let blob_path = output_dir.path().join("blobs/001/1.json");
+    let blobs = read_blobs(output_dir.path());
+    assert_eq!(blobs.len(), 2, "one line per article");
+    assert_eq!(blobs[0].id, 1);
+    assert_eq!(blobs[0].title, "Rust (programming language)");
     assert!(
-        blob_path.exists(),
-        "Blob file should exist at {:?}",
-        blob_path
+        blobs[0]
+            .abstract_text
+            .contains("systems programming language")
     );
-
-    let blob_content = std::fs::read_to_string(&blob_path).unwrap();
-    let blob: ArticleBlob = serde_json::from_str(&blob_content).unwrap();
-    assert_eq!(blob.id, 1);
-    assert_eq!(blob.title, "Rust (programming language)");
-    // abstract_text should contain the lead section, not the full text
-    assert!(blob.abstract_text.contains("systems programming language"));
+    assert!(!output_dir.path().join("blobs").exists());
 }
 
 #[test]
@@ -391,19 +377,105 @@ fn extraction_dry_run_writes_no_files() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         true,
     );
     let stats = run_extraction(&config).unwrap();
 
-    // Stats should still be collected
     assert_eq!(stats.articles(), 2);
 
-    // But no blob files should be written
-    assert_eq!(stats.blobs(), 0);
-    let blobs_dir = output_dir.path().join("blobs");
-    assert!(!blobs_dir.exists());
+    assert_eq!(stats.blobs(), 2);
+    assert!(!output_dir.path().join("content.jsonl").exists());
+}
+
+#[test]
+fn extraction_writes_one_file_per_csv_type() {
+    let tmp = create_bz2_xml(sample_xml());
+    let dir = TempDir::new().unwrap();
+    let input = tmp.path().to_str().unwrap();
+    let index = WikiIndex::build(input).unwrap();
+    run_extraction(&make_config(
+        input,
+        dir.path().to_str().unwrap(),
+        &index,
+        None,
+        false,
+    ))
+    .unwrap();
+
+    let mut written: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".csv"))
+        .collect();
+    written.sort();
+    let mut expected: Vec<String> = CsvType::ALL.iter().map(|t| t.file_name()).collect();
+    expected.sort();
+    assert_eq!(written, expected);
+}
+
+#[test]
+fn two_runs_write_identical_output() {
+    let tmp = create_bz2_xml(&chain_xml(20));
+    let input = tmp.path().to_str().unwrap();
+    let index = WikiIndex::build(input).unwrap();
+    let (a, b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    for dir in [&a, &b] {
+        run_extraction(&make_config(
+            input,
+            dir.path().to_str().unwrap(),
+            &index,
+            None,
+            false,
+        ))
+        .unwrap();
+    }
+    for name in CsvType::ALL
+        .iter()
+        .map(|t| t.file_name())
+        .chain(["content.jsonl".to_string()])
+    {
+        assert_eq!(
+            std::fs::read(a.path().join(&name)).unwrap(),
+            std::fs::read(b.path().join(&name)).unwrap(),
+            "{name} differs between runs"
+        );
+    }
+}
+
+#[test]
+fn rows_come_out_in_dump_order() {
+    let tmp = create_bz2_xml(&chain_xml(20));
+    let input = tmp.path().to_str().unwrap();
+    let index = WikiIndex::build(input).unwrap();
+    let dir = TempDir::new().unwrap();
+    run_extraction(&make_config(
+        input,
+        dir.path().to_str().unwrap(),
+        &index,
+        None,
+        false,
+    ))
+    .unwrap();
+
+    let nodes: String = (1..=20)
+        .map(|id| format!("{id},Page {id},Page\n"))
+        .collect();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("nodes.csv")).unwrap(),
+        format!("id:ID,title,:LABEL\n{nodes}"),
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("categories.csv")).unwrap(),
+        "id:ID(Category),name,:LABEL\n\
+        Group 1,Group 1,Category\n\
+        Group 2,Group 2,Category\n\
+        Group 0,Group 0,Category\n"
+    );
+
+    let ids: Vec<u32> = read_blobs(dir.path()).iter().map(|blob| blob.id).collect();
+    assert_eq!(ids, (1..=20).collect::<Vec<u32>>());
 }
 
 #[test]
@@ -416,14 +488,12 @@ fn extraction_respects_limit() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         Some(1),
         true,
     );
     let stats = run_extraction(&config).unwrap();
 
-    // With limit=1, at most 1 article should be processed
-    // (the limit applies to all page types seen, not just articles)
+    // The limit counts pages of every type, not articles.
     assert!(stats.articles() <= 1);
 }
 
@@ -437,7 +507,6 @@ fn nodes_csv_has_typed_headers_and_numeric_ids() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
@@ -453,11 +522,9 @@ fn nodes_csv_has_typed_headers_and_numeric_ids() {
 
     for record in rdr.records() {
         let record = record.unwrap();
-        // id should be numeric
+        // The id must parse as a number.
         record.get(0).unwrap().parse::<u32>().unwrap();
-        // title should be non-empty
         assert!(!record.get(1).unwrap().is_empty());
-        // label should be "Page"
         assert_eq!(record.get(2).unwrap(), "Page");
     }
 }
@@ -472,7 +539,6 @@ fn edges_csv_has_typed_headers_and_known_types() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
@@ -488,10 +554,9 @@ fn edges_csv_has_typed_headers_and_known_types() {
 
     for record in rdr.records() {
         let record = record.unwrap();
-        // start and end IDs should be numeric
+        // Both ids must parse as numbers.
         record.get(0).unwrap().parse::<u32>().unwrap();
         record.get(1).unwrap().parse::<u32>().unwrap();
-        // type should be LINKS_TO or SEE_ALSO
         let edge_type = record.get(2).unwrap();
         assert!(
             edge_type == "LINKS_TO" || edge_type == "SEE_ALSO",
@@ -502,7 +567,7 @@ fn edges_csv_has_typed_headers_and_known_types() {
 }
 
 // ---------------------------------------------------------------------------
-// New feature tests
+// Feature tests
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -515,13 +580,11 @@ fn extraction_produces_category_files() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
     let stats = run_extraction(&config).unwrap();
 
-    // categories.csv should exist with correct headers
     let cats_path = output_dir.path().join("categories.csv");
     assert!(cats_path.exists());
     let mut rdr = csv::Reader::from_path(&cats_path).unwrap();
@@ -530,7 +593,6 @@ fn extraction_produces_category_files() {
     assert_eq!(headers.get(1).unwrap(), "name");
     assert_eq!(headers.get(2).unwrap(), ":LABEL");
 
-    // article_categories.csv should exist
     let cat_edges_path = output_dir.path().join("article_categories.csv");
     assert!(cat_edges_path.exists());
     let mut rdr = csv::Reader::from_path(&cat_edges_path).unwrap();
@@ -539,8 +601,7 @@ fn extraction_produces_category_files() {
     assert_eq!(headers.get(1).unwrap(), ":END_ID(Category)");
     assert_eq!(headers.get(2).unwrap(), ":TYPE");
 
-    // Should have found categories
-    assert!(stats.categories() >= 2); // "Programming languages" + "Systems programming languages"
+    assert!(stats.categories() >= 2); // "Programming languages", "Systems programming languages"
     assert!(stats.category_edges() >= 3); // Rust has 2, Python has 1
 }
 
@@ -554,13 +615,11 @@ fn extraction_produces_images_csv() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
     let stats = run_extraction(&config).unwrap();
 
-    // Check image nodes file
     let image_nodes_path = output_dir.path().join("image_nodes.csv");
     assert!(image_nodes_path.exists());
     let mut rdr = csv::Reader::from_path(&image_nodes_path).unwrap();
@@ -568,7 +627,6 @@ fn extraction_produces_images_csv() {
     assert_eq!(headers.get(0).unwrap(), "id:ID(Image)");
     assert_eq!(headers.get(1).unwrap(), "filename");
 
-    // Check article-images relationship file
     let article_images_path = output_dir.path().join("article_images.csv");
     assert!(article_images_path.exists());
     let mut rdr = csv::Reader::from_path(&article_images_path).unwrap();
@@ -589,13 +647,11 @@ fn extraction_produces_external_links_csv() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
     let stats = run_extraction(&config).unwrap();
 
-    // Check external link nodes file
     let extlink_nodes_path = output_dir.path().join("external_link_nodes.csv");
     assert!(extlink_nodes_path.exists());
     let mut rdr = csv::Reader::from_path(&extlink_nodes_path).unwrap();
@@ -603,7 +659,6 @@ fn extraction_produces_external_links_csv() {
     assert_eq!(headers.get(0).unwrap(), "id:ID(ExternalLink)");
     assert_eq!(headers.get(1).unwrap(), "url");
 
-    // Check article-external-links relationship file
     let article_extlinks_path = output_dir.path().join("article_external_links.csv");
     assert!(article_extlinks_path.exists());
     let mut rdr = csv::Reader::from_path(&article_extlinks_path).unwrap();
@@ -624,24 +679,19 @@ fn blob_contains_enriched_data() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
     run_extraction(&config).unwrap();
 
-    let blob_path = output_dir.path().join("blobs/001/1.json");
-    let blob_content = std::fs::read_to_string(&blob_path).unwrap();
-    let blob: ArticleBlob = serde_json::from_str(&blob_content).unwrap();
+    let blob = read_blobs(output_dir.path()).remove(0);
 
-    // Should have categories
     assert!(!blob.categories.is_empty());
     assert!(
         blob.categories
             .contains(&"Programming languages".to_string())
     );
 
-    // Should have infobox
     assert!(!blob.infoboxes.is_empty());
     assert!(
         blob.infoboxes[0]
@@ -649,15 +699,12 @@ fn blob_contains_enriched_data() {
             .contains("Infobox programming language")
     );
 
-    // Should have sections
     assert!(!blob.sections.is_empty());
     assert!(blob.sections.contains(&"History".to_string()));
 
-    // Should have timestamp
     assert!(blob.timestamp.is_some());
     assert_eq!(blob.timestamp.as_deref(), Some("2024-01-15T10:30:00Z"));
 
-    // Should not be disambiguation
     assert!(!blob.is_disambiguation);
 }
 
@@ -671,16 +718,13 @@ fn extraction_finds_see_also_edges() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
     let stats = run_extraction(&config).unwrap();
 
-    // Rust has a "See also" section with Python
     assert!(stats.see_also_edges() >= 1);
 
-    // Verify edge types in CSV
     let edges_path = output_dir.path().join("edges.csv");
     let content = std::fs::read_to_string(&edges_path).unwrap();
     assert!(content.contains("SEE_ALSO"));
@@ -696,14 +740,12 @@ fn edges_exclude_namespace_links() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
     run_extraction(&config).unwrap();
 
-    // The dump holds a File: page (id 4) and a Category: page (id 5), and
-    // the Rust article links to both; neither may become an edge target.
+    // Rust links to the File: page (id 4) and the Category: page (id 5).
     let mut rdr = csv::Reader::from_path(output_dir.path().join("edges.csv")).unwrap();
     for record in rdr.records() {
         let target: u32 = record.unwrap().get(1).unwrap().parse().unwrap();
@@ -723,16 +765,12 @@ fn abstract_is_the_lead_without_infobox_or_later_sections() {
         tmp.path().to_str().unwrap(),
         output_dir.path().to_str().unwrap(),
         &index,
-        1,
         None,
         false,
     );
     run_extraction(&config).unwrap();
 
-    let blob: ArticleBlob = serde_json::from_str(
-        &std::fs::read_to_string(output_dir.path().join("blobs/001/1.json")).unwrap(),
-    )
-    .unwrap();
+    let blob = read_blobs(output_dir.path()).remove(0);
 
     assert!(
         blob.abstract_text
@@ -750,107 +788,10 @@ fn abstract_is_the_lead_without_infobox_or_later_sections() {
 }
 
 // ---------------------------------------------------------------------------
-// CSV sharding tests
-// ---------------------------------------------------------------------------
-
-#[test]
-fn sharded_csv_produces_numbered_files() {
-    let tmp = create_bz2_xml(sample_xml());
-    let output_dir = TempDir::new().unwrap();
-    let index = WikiIndex::build(tmp.path().to_str().unwrap()).unwrap();
-
-    let config = make_config(
-        tmp.path().to_str().unwrap(),
-        output_dir.path().to_str().unwrap(),
-        &index,
-        4,
-        None,
-        false,
-    );
-    let stats = run_extraction(&config).unwrap();
-
-    assert_eq!(stats.articles(), 2);
-
-    // With csv_shards=4, should produce numbered files, not the single-file names
-    assert!(!output_dir.path().join("nodes.csv").exists());
-    assert!(!output_dir.path().join("edges.csv").exists());
-
-    // Should have 4 shard files for each CSV type
-    for base in &[
-        "nodes",
-        "edges",
-        "categories",
-        "article_categories",
-        "image_nodes",
-        "article_images",
-        "external_link_nodes",
-        "article_external_links",
-    ] {
-        for shard in 0..4u32 {
-            let path = output_dir.path().join(format!("{}_{:03}.csv", base, shard));
-            assert!(path.exists(), "Missing shard file: {:?}", path);
-        }
-    }
-
-    // Each shard file should have a header
-    for shard in 0..4u32 {
-        let path = output_dir.path().join(format!("nodes_{:03}.csv", shard));
-        let content = std::fs::read_to_string(&path).unwrap();
-        let lines: Vec<&str> = content.trim().lines().collect();
-        assert!(lines[0].contains("id:ID"), "Shard {} missing header", shard);
-    }
-
-    // All node records across shards should total 2 articles
-    let mut total_records = 0;
-    for shard in 0..4u32 {
-        let path = output_dir.path().join(format!("nodes_{:03}.csv", shard));
-        let mut rdr = csv::Reader::from_path(&path).unwrap();
-        total_records += rdr.records().count();
-    }
-    assert_eq!(total_records, 2, "Total node records across shards");
-}
-
-#[test]
-fn single_csv_shard_produces_original_filenames() {
-    let tmp = create_bz2_xml(sample_xml());
-    let output_dir = TempDir::new().unwrap();
-    let index = WikiIndex::build(tmp.path().to_str().unwrap()).unwrap();
-
-    let config = make_config(
-        tmp.path().to_str().unwrap(),
-        output_dir.path().to_str().unwrap(),
-        &index,
-        1,
-        None,
-        false,
-    );
-    run_extraction(&config).unwrap();
-
-    // With csv_shards=1, should produce original filenames
-    assert!(output_dir.path().join("nodes.csv").exists());
-    assert!(output_dir.path().join("edges.csv").exists());
-    assert!(output_dir.path().join("categories.csv").exists());
-    assert!(output_dir.path().join("article_categories.csv").exists());
-    assert!(output_dir.path().join("image_nodes.csv").exists());
-    assert!(output_dir.path().join("article_images.csv").exists());
-    assert!(output_dir.path().join("external_link_nodes.csv").exists());
-    assert!(
-        output_dir
-            .path()
-            .join("article_external_links.csv")
-            .exists()
-    );
-
-    // Should NOT have numbered files
-    assert!(!output_dir.path().join("nodes_000.csv").exists());
-}
-
-// ---------------------------------------------------------------------------
 // Resume tests
 // ---------------------------------------------------------------------------
 
-/// A dump of `n` articles, each linking to the next and filed in one of three
-/// categories, so every chunk writes nodes, edges and category rows.
+/// Each page links to the next and has one of three categories, so every chunk writes every row type.
 fn chain_xml(n: u32) -> String {
     let pages: String = (1..=n)
         .map(|id| {
@@ -877,6 +818,14 @@ fn sorted_lines(path: &std::path::Path) -> Vec<String> {
     lines
 }
 
+fn read_blobs(dir: &std::path::Path) -> Vec<ArticleBlob> {
+    std::fs::read_to_string(dir.join("content.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
 #[test]
 fn resume_after_a_crash_matches_an_uninterrupted_run() {
     let tmp = create_bz2_xml(&chain_xml(20));
@@ -885,16 +834,14 @@ fn resume_after_a_crash_matches_an_uninterrupted_run() {
 
     let full_dir = TempDir::new().unwrap();
     let full_out = full_dir.path().to_str().unwrap();
-    run_extraction(&make_config(input, full_out, &index, 1, None, false)).unwrap();
+    run_extraction(&make_config(input, full_out, &index, None, false)).unwrap();
 
     // First attempt: checkpoints every 2 pages, stopped by --limit at 9 pages.
     // Page 9 is written but no checkpoint covers it, as after a crash.
     let dir = TempDir::new().unwrap();
     let out = dir.path().to_str().unwrap();
-    let identity = RunIdentity::of(input, out, 1000, 1, false).unwrap();
-    let mgr = CheckpointManager::new(identity.clone());
-    let mut first = make_config(input, out, &index, 1, Some(9), false);
-    first.checkpoint_mgr = Some(&mgr);
+    let identity = RunIdentity::of(input, out, false).unwrap();
+    let first = make_config(input, out, &index, Some(9), false);
     run_extraction(&first).unwrap();
 
     // A crash mid-write also leaves a torn last row.
@@ -906,24 +853,33 @@ fn resume_after_a_crash_matches_an_uninterrupted_run() {
         file.write_all(b"99,Torn").unwrap();
     }
 
-    let cp = checkpoint::load_if_valid(&identity).unwrap().unwrap();
+    let cp = match checkpoint::load_if_valid(&identity).unwrap() {
+        CheckpointLoad::Valid(checkpoint) => checkpoint,
+        other => panic!("expected a valid checkpoint, got {other:?}"),
+    };
     assert_eq!(cp.resume_point, ResumePoint::AfterPages(8));
+    // Counts the eight pages on disk, not the ninth a worker was processing.
+    assert_eq!(cp.stats.articles_processed, 8);
+    assert_eq!(cp.stats.blobs_written, 8);
 
-    let mut second = make_config(input, out, &index, 1, None, false);
-    second.resume_from = Some(&cp);
-    second.checkpoint_mgr = Some(&mgr);
+    let second = ExtractionConfig {
+        mode: ExtractMode::Resume {
+            checkpoint: cp,
+            checkpoint_mgr: CheckpointManager::new(identity),
+        },
+        ..make_config(input, out, &index, None, false)
+    };
     let stats = run_extraction(&second).unwrap();
 
     assert_eq!(stats.articles(), 20);
-    for name in [
-        "nodes.csv",
-        "edges.csv",
-        "categories.csv",
-        "article_categories.csv",
-    ] {
+    for name in CsvType::ALL
+        .iter()
+        .map(|t| t.file_name())
+        .chain(["content.jsonl".to_string()])
+    {
         assert_eq!(
-            sorted_lines(&full_dir.path().join(name)),
-            sorted_lines(&dir.path().join(name)),
+            std::fs::read(full_dir.path().join(&name)).unwrap(),
+            std::fs::read(dir.path().join(&name)).unwrap(),
             "{name} differs after resume"
         );
     }
@@ -940,7 +896,6 @@ fn limit_stops_reading_and_is_exact_across_chunks() {
         input,
         dir.path().to_str().unwrap(),
         &index,
-        1,
         Some(7),
         false,
     ))
@@ -954,19 +909,18 @@ fn limit_stops_reading_and_is_exact_across_chunks() {
 }
 
 // ---------------------------------------------------------------------------
-// End to end: extract -> merge -> analytics -> load
+// End to end: extract -> analytics -> load
 // ---------------------------------------------------------------------------
 
 #[test]
-fn sharded_extraction_round_trips_into_duckdb() {
+fn extraction_round_trips_into_duckdb() {
     let tmp = create_bz2_xml(sample_xml());
     let input = tmp.path().to_str().unwrap();
     let index = WikiIndex::build(input).unwrap();
     let dir = TempDir::new().unwrap();
     let out = dir.path().to_str().unwrap();
 
-    run_extraction(&make_config(input, out, &index, 2, None, false)).unwrap();
-    merge::merge_csv_shards(out, 2).unwrap();
+    run_extraction(&make_config(input, out, &index, None, false)).unwrap();
     let analytics_stats = analytics::run_analytics(&AnalyticsConfig {
         output_dir: out.to_string(),
         ..Default::default()
@@ -1000,8 +954,84 @@ fn sharded_extraction_round_trips_into_duckdb() {
         query("SELECT DISTINCT category_id FROM article_categories ORDER BY ALL"),
         vec!["Programming languages", "Systems programming languages"]
     );
+    assert_eq!(
+        query("SELECT unnest(categories) FROM article_content WHERE id = 1"),
+        vec!["Programming languages", "Systems programming languages"]
+    );
     let rank_sum: f64 = db
         .query_row("SELECT sum(pagerank) FROM analytics", [], |row| row.get(0))
         .unwrap();
     assert!((rank_sum - 1.0).abs() < 1e-9, "ranks sum to {rank_sum}");
+}
+
+#[test]
+fn infoboxes_round_trip_into_duckdb() {
+    let tmp = create_bz2_xml(&infobox_xml());
+    let input = tmp.path().to_str().unwrap();
+    let index = WikiIndex::build(input).unwrap();
+    let dir = TempDir::new().unwrap();
+    let out = dir.path().to_str().unwrap();
+    cache::save_index(&index, input, out).unwrap();
+
+    run_extraction(&make_config(input, out, &index, None, false)).unwrap();
+    let stats = infobox_tables::run_infoboxes(&InfoboxConfig {
+        input: input.to_string(),
+        output_dir: out.to_string(),
+    })
+    .unwrap();
+    assert_eq!(stats.field_rows, 4);
+    let load_stats = load::run_load(&LoadConfig::new(out)).unwrap();
+
+    let db = duckdb::Connection::open(&load_stats.db_path).unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT t.box_idx || ' ' || f.infobox_type || ' ' || t.key || ' ' || t.ord || ' ' \
+                    || t.target_title || ' ' || coalesce(t.dst::VARCHAR, 'NULL') \
+             FROM infobox_field_targets t \
+             JOIN infobox_fields f USING (article_id, box_idx, field_idx) \
+             ORDER BY t.box_idx, t.key, t.ord",
+        )
+        .unwrap();
+    let rows: Vec<String> = stmt
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "0 programming language designed_by 0 Graydon Hoare NULL",
+            "0 programming language influenced_by 0 C++ 2",
+            "0 programming language influenced_by 1 Haskell (programming language) 3",
+            "0 programming language influenced_by 2 OCaml 4",
+            "0 programming language influenced_by 3 ML language 5",
+            "1 software developer 0 Mozilla NULL",
+        ]
+    );
+    let meta_rows: i64 = db
+        .query_row("SELECT count(*) FROM article_meta", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(meta_rows, 5, "one per article with text");
+}
+
+#[test]
+fn a_fresh_extraction_removes_stale_infobox_csvs() {
+    let tmp = create_bz2_xml(sample_xml());
+    let input = tmp.path().to_str().unwrap();
+    let index = WikiIndex::build(input).unwrap();
+    let dir = TempDir::new().unwrap();
+    for name in [INFOBOX_FIELDS_FILE, INFOBOX_TARGETS_FILE] {
+        std::fs::write(dir.path().join(name), "stale\n").unwrap();
+    }
+    run_extraction(&make_config(
+        input,
+        dir.path().to_str().unwrap(),
+        &index,
+        None,
+        false,
+    ))
+    .unwrap();
+    for name in [INFOBOX_FIELDS_FILE, INFOBOX_TARGETS_FILE] {
+        assert!(!dir.path().join(name).exists(), "{name} survived");
+    }
 }
